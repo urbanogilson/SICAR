@@ -191,7 +191,7 @@ uv run interrogate src
 uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
 ```
 
-Os testes de integração baixam dados reais do SICAR e por isso são lentos (cerca de 10 minutos). A CI os executa semanalmente e em pull requests que alteram a biblioteca:
+Os testes de integração baixam dados reais do SICAR e por isso são lentos (cerca de 10 minutos). A CI os executa semanalmente; para testar um pull request, execute o workflow *Integration tests* na branch dele (aba Actions, ou `gh workflow run integration.yml --ref <branch>`). Para executá-los localmente:
 
 ```bash
 uv run python -m unittest tests/integration/*.py
