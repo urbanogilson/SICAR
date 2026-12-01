@@ -1,422 +1,360 @@
-import random
-import ssl
+import os
+import tempfile
 import unittest
-from pathlib import Path, PosixPath
-from unittest.mock import MagicMock, call, patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import httpx
-from PIL import Image
 
-from SICAR import Sicar
-from SICAR.drivers import Captcha
+from SICAR import FileType, Polygon, Sicar, State
 from SICAR.exceptions import (
-    FailedToDownloadCaptchaException,
+    CityNotValidException,
     FailedToDownloadPolygonException,
     FailedToGetReleaseDateException,
+    FileTypeNotValidException,
+    PolygonNotFoundException,
     PolygonNotValidException,
     StateCodeNotValidException,
     UrlNotOkException,
 )
-from SICAR.polygon import Polygon
-from SICAR.state import State
+
+API = "https://consulta.car.gov.br/api"
+S3_URL = "https://s3.example.com/file?X-Amz-Signature=abc"
+CITIES = [
+    {"id": 1600303, "name": "Macapá", "bounderBox": "POLYGON(())"},
+    {"id": 1600600, "name": "Santana", "bounderBox": "POLYGON(())"},
+    {"id": 1600501, "name": "Pedra Branca do Amapari", "bounderBox": "POLYGON(())"},
+]
 
 
-class MockCaptcha(Captcha):
-    def get_captcha(self, captcha):
-        return "mocked_captcha"
+def response(status_code=httpx.codes.OK, text="", json=None):
+    mock = MagicMock(status_code=status_code, text=text)
+    mock.json.return_value = json
+    return mock
+
+
+def stream(status_code=httpx.codes.OK, chunks=(b"abc", b"def"), headers=None):
+    mock = MagicMock(status_code=status_code)
+    mock.headers = {"Content-Length": "6"} if headers is None else headers
+    mock.iter_bytes.return_value = iter(chunks)
+    context = MagicMock()
+    context.__enter__.return_value = mock
+    return context
 
 
 class SicarTestCase(unittest.TestCase):
     def setUp(self):
-        self.mocked_captcha = MockCaptcha
-        self.mock_initialize_cookies = patch("SICAR.sicar.Sicar._initialize_cookies")
-        self.mock_initialize_cookies.start()
+        self.sicar = Sicar()
+        self.sicar._session = MagicMock()
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        sleep = patch("SICAR.sicar.time.sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+        tqdm = patch("SICAR.sicar.tqdm")
+        tqdm.start()
+        self.addCleanup(tqdm.stop)
 
-    def tearDown(self):
-        self.mock_initialize_cookies.stop()
 
-    @patch.object(Sicar, "_get")
-    def test_initialize_cookies(self, mock_get):
-        self.mock_initialize_cookies.stop()
-        Sicar(driver=self.mocked_captcha)
-        mock_get.assert_called_once_with(
-            "https://consultapublica.car.gov.br/publico/imoveis/index"
-        )
-        self.mock_initialize_cookies.start()
-
-    def test_ocr_driver_integration(self):
-        sicar = Sicar(driver=self.mocked_captcha)
-        captcha_image = Image.new("RGB", (10, 10))
-        self.assertEqual(sicar._driver.get_captcha(captcha_image), "mocked_captcha")
+class SessionTestCase(unittest.TestCase):
+    @patch("httpx.Client")
+    def test_create_session_with_default_headers(self, client):
+        sicar = Sicar()
+        client.assert_called_once_with()
+        headers = sicar._session.headers.update.call_args.args[0]
+        self.assertEqual(headers["Connection"], "close")
+        self.assertIn("User-Agent", headers)
 
     @patch("httpx.Client")
-    def test_create_session_uses_verified_context(self, mock_session):
-        Sicar(driver=self.mocked_captcha)
-        mock_session.assert_called_once()
-        context = mock_session.call_args.kwargs["verify"]
-        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
-        self.assertTrue(context.check_hostname)
-        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
-        self.assertEqual(context.maximum_version, ssl.TLSVersion.TLSv1_2)
-
-    @patch("httpx.Client")
-    def test_create_session_with_custom_headers(self, mock_session):
-        sicar = Sicar(driver=self.mocked_captcha, headers={"Custom-Header": "Value"})
-        mock_session.assert_called_once()
+    def test_create_session_with_custom_headers(self, client):
+        sicar = Sicar(headers={"Custom-Header": "Value"})
         sicar._session.headers.update.assert_called_once_with(
             {"Custom-Header": "Value"}
         )
 
-    @patch("httpx.Client")
-    def test_create_session_with_default_headers(self, mock_session):
-        sicar = Sicar(driver=self.mocked_captcha)
-        mock_session.assert_called_once()
-        sicar._session.headers.update.assert_called_once_with(
-            {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Connection": "close",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            }
+
+class GetTestCase(SicarTestCase):
+    def test_get_success(self):
+        self.sicar._session.get.return_value = response()
+        self.assertIs(
+            self.sicar._get("https://example.com", params={"a": 1}),
+            self.sicar._session.get.return_value,
+        )
+        self.sicar._session.get.assert_called_once_with(
+            url="https://example.com", params={"a": 1}
         )
 
-    def test_get_with_successful_response(self):
-        with patch.object(httpx.Client, "get") as stream_mock:
-            stream_mock.return_value = MagicMock(status_code=httpx.codes.OK)
-            sicar = Sicar(driver=self.mocked_captcha)
-            response = sicar._get("https://example.com")
-            sicar._session.get.assert_called_once_with(url="https://example.com")
-            self.assertIsInstance(response, MagicMock)
+    def test_get_bad_status(self):
+        self.sicar._session.get.return_value = response(httpx.codes.NOT_FOUND)
+        with self.assertRaises(UrlNotOkException):
+            self.sicar._get("https://example.com")
 
-    def test_get_with_unsuccessful_response(self):
-        sicar = Sicar(driver=self.mocked_captcha)
-        with patch.object(httpx.Client, "get") as stream_mock:
-            stream_mock.return_value = MagicMock(status_code=httpx.codes.NOT_FOUND)
-            with self.assertRaises(UrlNotOkException):
-                sicar._get("https://example.com")
+    def test_get_transport_error(self):
+        self.sicar._session.get.side_effect = httpx.ConnectError("boom")
+        with self.assertRaises(UrlNotOkException):
+            self.sicar._get("https://example.com")
 
-    @patch("random.random", lambda: 0.1)
-    def test_download_captcha_success(self):
-        mock_response = MagicMock(
-            status_code=httpx.codes.OK, content=b"mocked_image_data"
-        )
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._get = MagicMock(return_value=mock_response)
-        mock_image = MagicMock(spec=Image.Image)
-        Image.open = MagicMock(return_value=mock_image)
 
-        captcha_image = sicar._download_captcha()
-
-        sicar._get.assert_called_once_with(
-            f"https://consultapublica.car.gov.br/publico/municipios/ReCaptcha?id={int(random.random() * 1000000)}"
-        )
-        Image.open.assert_called_once()
-        self.assertEqual(captcha_image, mock_image)
-
-    @patch("random.random", lambda: 0.1)
-    def test_download_captcha_invalid_image(self):
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._get = MagicMock(
-            return_value=MagicMock(
-                status_code=httpx.codes.OK, content=b"invalid_captcha_image"
-            )
-        )
-
-        with self.assertRaises(FailedToDownloadCaptchaException):
-            sicar._download_captcha()
-
-        sicar._get.assert_called_once()
-
-    def test_download_captcha_failure(self):
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._get = MagicMock(
-            return_value=MagicMock(status_code=httpx.codes.NOT_FOUND)
-        )
-
-        with self.assertRaises(FailedToDownloadCaptchaException):
-            sicar._download_captcha()
-
-        sicar._get.assert_called_once()
-
-    @patch("builtins.open", new_callable=MagicMock)
-    @patch("SICAR.sicar.Path", wraps=Path)
-    @patch("tqdm.tqdm", side_effect=lambda *args, **kwargs: MagicMock())
-    def test_download_polygon_success(self, mock_tqdm, mock_path, mock_open):
-        state = State.MG
-        polygon = Polygon.APPS
-        captcha = "abc123"
-        folder = "polygons"
-        response_mock = MagicMock()
-        response_mock.status_code = httpx.codes.OK
-        response_mock.headers = {
-            "Content-Type": "application/zip",
-            "Content-Length": 4096,
-        }
-
-        response_mock.iter_bytes = lambda: (
-            (yield b"chunk1"),
-            (yield b"chunk2"),
-        )
-
-        with patch.object(httpx.Client, "stream") as stream_mock:
-            stream_mock.return_value.__enter__.return_value = response_mock
-            sicar = Sicar(driver=self.mocked_captcha)
-            result = sicar._download_polygon(state, polygon, captcha, folder)
-
-        stream_mock.assert_called_once_with(
-            "GET",
-            r"https://consultapublica.car.gov.br/publico/estados/downloadBase?idEstado=MG&tipoBase=APPS&ReCaptcha=abc123",
-            timeout=60,
-        )
-        mock_path.assert_called_once_with(f"{folder}/{state.value}_{polygon.value}")
-        mock_open.assert_called_once_with(
-            PosixPath(f"{folder}/{state.value}_{polygon.value}.zip"), "wb"
-        )
-        mock_open.return_value.__enter__.return_value.write.assert_called()
-        self.assertEqual(
-            result, PosixPath(f"{folder}/{state.value}_{polygon.value}.zip")
-        )
-
-    def test_download_polygon_failed_response(self):
-        with patch.object(httpx.Client, "stream") as stream_mock:
-            stream_mock.return_value.__enter__.return_value = MagicMock(
-                status_code=httpx.codes.NOT_FOUND
-            )
-
-            sicar = Sicar(driver=self.mocked_captcha)
-
-            with self.assertRaises(FailedToDownloadPolygonException):
-                sicar._download_polygon(
-                    state=State.MG,
-                    polygon=Polygon.APPS,
-                    captcha="abc123",
-                    folder="polygons",
-                    chunk_size=1024,
-                )
-
-    def test_download_polygon_raises_on_transport_error(self):
-        with patch.object(
-            httpx.Client, "stream", side_effect=httpx.ReadTimeout("timed out")
-        ):
-            sicar = Sicar(driver=self.mocked_captcha)
-
-            with self.assertRaises(FailedToDownloadPolygonException):
-                sicar._download_polygon(
-                    state=State.MG,
-                    polygon=Polygon.APPS,
-                    captcha="abc123",
-                    folder="polygons",
-                    chunk_size=1024,
-                )
-
-    def test_download_polygon_fails_on_html_response(self):
-        state = State.MG
-        polygon = Polygon.APPS
-        captcha = "abc123"
-        folder = "polygons"
-        chunk_size = 1024
-
-        with patch.object(httpx.Client, "stream") as stream_mock:
-            stream_mock.return_value.__enter__.return_value = MagicMock(
-                status_code=httpx.codes.OK, headers={"Content-Type": "text/html"}
-            )
-
-            sicar = Sicar(driver=self.mocked_captcha)
-
-            with self.assertRaises(FailedToDownloadPolygonException):
-                sicar._download_polygon(state, polygon, captcha, folder, chunk_size)
-
-    @patch("pathlib.Path.mkdir")
-    def test_download_state_valid_captcha(self, mock_mkdir):
-        state = State.MG
-        polygon = Polygon.APPS
-        tries = 25
-        folder = "temp"
-        chunk_size = 1024
-
-        sicar = Sicar(driver=self.mocked_captcha)
-        mock_download_captcha = MagicMock(return_value=Image.Image)
-        sicar._download_captcha = mock_download_captcha
-
-        mock_get_captcha = MagicMock(return_value="ABCDE")
-        sicar._driver.get_captcha = mock_get_captcha
-
-        mock_download_polygon = MagicMock(return_value=Path("polygon.zip"))
-        sicar._download_polygon = mock_download_polygon
-
-        result = sicar.download_state(
-            state, polygon, folder, tries, chunk_size=chunk_size
-        )
-
-        mock_mkdir.assert_called_once_with(parents=True, exist_ok=True)
-        mock_download_captcha.assert_called_once()
-
-        mock_get_captcha.assert_called_once_with(mock_download_captcha.return_value)
-
-        mock_download_polygon.assert_called_once_with(
-            state=state,
-            polygon=polygon,
-            captcha="ABCDE",
-            folder=folder,
-            chunk_size=chunk_size,
-            timeout=60,
-        )
-
-        self.assertIsInstance(result, Path)
-        self.assertEqual(result, Path("polygon.zip"))
-
-    @patch("pathlib.Path.mkdir")
-    @patch("time.sleep", return_value=None)
-    def test_download_polygon_invalid_captcha(self, mock_time, mock_mkdir):
-        state = State.MG
-        polygon = Polygon.APPS
-        tries = 25
-        folder = "temp"
-        chunk_size = 1024
-
-        sicar = Sicar(driver=self.mocked_captcha)
-        mock_download_captcha = MagicMock(return_value=Image.Image)
-        sicar._download_captcha = mock_download_captcha
-
-        mock_get_captcha = MagicMock(return_value="ABCD")
-        sicar._driver.get_captcha = mock_get_captcha
-
-        mock_download_polygon = MagicMock(return_value=Path("polygon.zip"))
-        sicar._download_polygon = mock_download_polygon
-
-        result = sicar.download_state(
-            state, polygon, folder, tries, chunk_size=chunk_size
-        )
-
-        mock_mkdir.assert_called_once_with(parents=True, exist_ok=True)
-        self.assertEqual(mock_download_captcha.call_count, tries)
-        self.assertEqual(mock_get_captcha.call_count, tries)
-        mock_get_captcha.assert_called_with(mock_download_captcha.return_value)
-
-        mock_download_polygon.assert_not_called()
-
-        self.assertIsNone(result)
-
-    @patch("time.sleep", return_value=None)
-    def test_download_polygon_invalid_captcha_failed_to_download_captcha_exception(
-        self, mock_time
-    ):
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._get = MagicMock(
-            return_value=MagicMock(status_code=httpx.codes.NOT_FOUND)
-        )
-        sicar.download_state(State.MG, Polygon.APPS, "temp", 25, chunk_size=1024)
-
-    @patch("time.sleep", return_value=None)
-    def test_download_polygon_invalid_captcha_failed_to_download_polygon_exception(
-        self, mock_time
-    ):
-        sicar = Sicar(driver=self.mocked_captcha)
-        mock_download_captcha = MagicMock(return_value=Image.Image)
-        sicar._download_captcha = mock_download_captcha
-
-        mock_get_captcha = MagicMock(return_value="ABCDE")
-        sicar._driver.get_captcha = mock_get_captcha
-
-        mock_download_polygon = MagicMock()
-        mock_download_polygon.side_effect = FailedToDownloadPolygonException()
-        sicar._download_polygon = mock_download_polygon
-
-        sicar.download_state(State.MG, Polygon.APPS, "temp", 25, chunk_size=1024)
-
-    @patch("time.sleep", return_value=None)
-    def test_download_state_invalid_captcha_debug(self, mock_time):
-        sicar = Sicar(driver=self.mocked_captcha)
-        mock_download_captcha = MagicMock(return_value=Image.Image)
-        sicar._download_captcha = mock_download_captcha
-
-        mock_get_captcha = MagicMock(return_value="invalid")
-        sicar._driver.get_captcha = mock_get_captcha
-
-        mock_download_polygon = MagicMock(return_value=Path("polygon.zip"))
-        sicar._download_polygon = mock_download_polygon
-
-        with self.assertLogs("SICAR.sicar", level="DEBUG") as captured:
-            sicar.download_state(State.MG, Polygon.APPS, "temp", 25, chunk_size=1024)
-
-        self.assertTrue(
-            any("Invalid captcha" in message for message in captured.output)
-        )
-
-    def test_download_state_invalid_state_code(self):
-        sicar = Sicar(driver=self.mocked_captcha)
+class ParseTestCase(unittest.TestCase):
+    def test_parse_state(self):
+        self.assertIs(Sicar._parse_state(State.MG), State.MG)
+        self.assertIs(Sicar._parse_state("mg"), State.MG)
         with self.assertRaises(StateCodeNotValidException):
-            sicar.download_state(
-                "INVALID_STATE", Polygon.APPS, "temp", 25, chunk_size=1024
-            )
+            Sicar._parse_state("XX")
 
-    def test_download_state_invalid_polygon_code(self):
-        sicar = Sicar(driver=self.mocked_captcha)
+    def test_parse_polygon(self):
+        self.assertIs(Sicar._parse_polygon(Polygon.APPS), Polygon.APPS)
+        self.assertIs(Sicar._parse_polygon("apps"), Polygon.APPS)
         with self.assertRaises(PolygonNotValidException):
-            sicar.download_state(
-                State.MG, "INVALID_POLYGON", "temp", 25, chunk_size=1024
-            )
+            Sicar._parse_polygon("NOPE")
 
-    @patch("SICAR.sicar.Sicar.download_state")
-    @patch("pathlib.Path.mkdir")
-    def test_download_country(self, mock_mkdir, mock_download_state):
-        sicar = Sicar(driver=self.mocked_captcha)
-        state = State.MG
-        polygon = Polygon.APPS
-        tries = 25
-        folder = "/path/to/folder"
-        chunk_size = 1024
+    def test_parse_file_type(self):
+        self.assertIs(Sicar._parse_file_type(FileType.CSV), FileType.CSV)
+        self.assertIs(Sicar._parse_file_type("gpkg"), FileType.GPKG)
+        self.assertIs(Sicar._parse_file_type("shp"), FileType.SHAPEFILE)
+        with self.assertRaises(FileTypeNotValidException):
+            Sicar._parse_file_type("pdf")
 
-        mock_download_state.return_value = {
-            "State1": Path("/path/to/123.zip"),
-            "State2": Path("/path/to/456.zip"),
+    def test_theme(self):
+        self.assertEqual(Sicar._theme(Polygon.APPS, FileType.CSV), "APP")
+        self.assertEqual(Sicar._theme(Polygon.APPS, FileType.GPKG), "APP")
+        self.assertEqual(Sicar._theme(Polygon.APPS, FileType.SHAPEFILE), "APPS")
+        self.assertEqual(
+            Sicar._theme(Polygon.LEGAL_RESERVE, FileType.CSV), "RESERVA_LEGAL"
+        )
+
+    def test_normalize(self):
+        self.assertEqual(Sicar._normalize("  São   Paulo "), "sao paulo")
+        self.assertEqual(Sicar._normalize("PAU D'ARCO"), "pau d'arco")
+
+
+class CitiesTestCase(SicarTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sicar._session.get.return_value = response(json=CITIES)
+
+    def test_get_cities_is_cached(self):
+        expected = {
+            "Macapá": 1600303,
+            "Santana": 1600600,
+            "Pedra Branca do Amapari": 1600501,
         }
+        self.assertEqual(self.sicar.get_cities("ap"), expected)
+        cities = self.sicar.get_cities(State.AP)
+        self.assertEqual(cities, expected)
+        self.sicar._session.get.assert_called_once_with(
+            url=f"{API}/state/getCitiesByUf/AP"
+        )
+        cities.clear()
+        self.assertEqual(self.sicar.get_cities(State.AP), expected)
 
-        sicar.download_country(polygon, folder, tries, chunk_size)
+    def test_resolve_city(self):
+        for city in ["Macapá", "macapa", " MACAPÁ ", 1600303]:
+            self.assertEqual(self.sicar._resolve_city(State.AP, city), "Macapá")
 
-        expected_calls = {"path": [], "download_state": []}
-        for state in State:
-            expected_calls["path"].append(call(parents=True, exist_ok=True))
-            expected_calls["download_state"].append(
-                call(
-                    state=state,
-                    polygon=polygon,
-                    folder=folder,
-                    tries=tries,
-                    chunk_size=chunk_size,
-                    timeout=60,
-                )
+    def test_resolve_city_invalid(self):
+        for city in ["Belém", 1234567]:
+            with self.assertRaises(CityNotValidException):
+                self.sicar._resolve_city(State.AP, city)
+
+
+class GetFileUrlTestCase(SicarTestCase):
+    def test_state_csv(self):
+        self.sicar._session.get.return_value = response(text=f" {S3_URL}\n")
+        self.assertEqual(
+            self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.CSV), S3_URL
+        )
+        self.sicar._session.get.assert_called_once_with(
+            f"{API}/downloadBase/get-url-file-s3",
+            params={"fileName": "AC_APP.csv", "typeFile": "csv"},
+        )
+
+    def test_city_gpkg(self):
+        self.sicar._session.get.return_value = response(text=S3_URL)
+        self.sicar._get_file_url(
+            State.AP, Polygon.AREA_FALL, FileType.GPKG, city="Macapá"
+        )
+        self.sicar._session.get.assert_called_once_with(
+            f"{API}/downloadBase/get-url-file-s3",
+            params={"fileName": "AP_Macapá_AREA_POUSIO.gpkg", "typeFile": "gpkg"},
+        )
+
+    def test_state_shapefile(self):
+        self.sicar._session.get.return_value = response(text=S3_URL)
+        self.sicar._get_file_url(State.MG, Polygon.APPS, FileType.SHAPEFILE)
+        self.sicar._session.get.assert_called_once_with(
+            f"{API}/geo/zip", params={"uf": "MG", "tema": "APPS"}
+        )
+
+    def test_not_found(self):
+        self.sicar._session.get.return_value = response(httpx.codes.NOT_FOUND)
+        with self.assertRaises(PolygonNotFoundException) as context:
+            self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.CSV)
+        self.assertEqual(context.exception.file_name, "AC_APP.csv")
+
+    def test_server_error(self):
+        self.sicar._session.get.return_value = response(
+            httpx.codes.INTERNAL_SERVER_ERROR, text="https://oops"
+        )
+        with self.assertRaises(FailedToDownloadPolygonException):
+            self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.SHAPEFILE)
+
+    def test_unexpected_body(self):
+        self.sicar._session.get.return_value = response(text="<html>")
+        with self.assertRaises(FailedToDownloadPolygonException):
+            self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.CSV)
+
+
+class DownloadFileTestCase(SicarTestCase):
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.folder.name) / "AC_APPS.zip"
+
+    def test_success(self):
+        self.sicar._session.stream.return_value = stream()
+        self.assertEqual(
+            self.sicar._download_file(S3_URL, self.path, "desc", 3, 10), self.path
+        )
+        self.assertEqual(self.path.read_bytes(), b"abcdef")
+        self.assertEqual(os.listdir(self.folder.name), ["AC_APPS.zip"])
+        self.sicar._session.stream.assert_called_once_with("GET", S3_URL, timeout=10)
+        self.sicar._session.stream.return_value.__enter__.return_value.iter_bytes.assert_called_once_with(
+            3
+        )
+
+    def test_success_without_content_length(self):
+        self.sicar._session.stream.return_value = stream(headers={})
+        self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(self.path.read_bytes(), b"abcdef")
+
+    def test_bad_status(self):
+        self.sicar._session.stream.return_value = stream(httpx.codes.FORBIDDEN)
+        with self.assertRaises(FailedToDownloadPolygonException):
+            self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(os.listdir(self.folder.name), [])
+
+    def test_interrupted_download_leaves_no_file(self):
+        def chunks():
+            yield b"abc"
+            raise httpx.ReadTimeout("timeout")
+
+        self.sicar._session.stream.return_value = stream(chunks=chunks())
+        with self.assertRaises(FailedToDownloadPolygonException):
+            self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(os.listdir(self.folder.name), [])
+
+
+class DownloadTestCase(SicarTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sicar._get_file_url = MagicMock(return_value=S3_URL)
+        self.sicar._download_file = MagicMock(side_effect=lambda url, path, **_: path)
+
+    def test_download_state(self):
+        folder = Path(self.folder.name) / "new"
+        path = self.sicar.download_state("ac", "apps", folder)
+        self.assertEqual(path, folder / "AC_APPS.zip")
+        self.assertTrue(folder.is_dir())
+        self.sicar._get_file_url.assert_called_once_with(
+            State.AC, Polygon.APPS, FileType.SHAPEFILE, None
+        )
+        self.sicar._download_file.assert_called_once_with(
+            S3_URL,
+            folder / "AC_APPS.zip",
+            description="Downloading 'APPS' (SHP) for 'AC'",
+            chunk_size=1024,
+            timeout=60,
+        )
+
+    def test_download_state_file_type(self):
+        path = self.sicar.download_state(
+            State.AC, Polygon.APPS, self.folder.name, file_type="csv"
+        )
+        self.assertEqual(path, Path(self.folder.name) / "AC_APPS.csv")
+
+    def test_download_city(self):
+        self.sicar._session.get.return_value = response(json=CITIES)
+        path = self.sicar.download_city(
+            "AP", "macapa", Polygon.AREA_FALL, self.folder.name
+        )
+        self.assertEqual(path, Path(self.folder.name) / "AP_Macapá_AREA_POUSIO.gpkg")
+        self.sicar._get_file_url.assert_called_once_with(
+            State.AP, Polygon.AREA_FALL, FileType.GPKG, "Macapá"
+        )
+
+    def test_download_city_rejects_shapefile(self):
+        with self.assertRaises(FileTypeNotValidException):
+            self.sicar.download_city(
+                "AP", "Macapá", Polygon.APPS, file_type=FileType.SHAPEFILE
             )
+        self.sicar._session.get.assert_not_called()
 
-        mock_mkdir.assert_has_calls(expected_calls["path"])
-        mock_download_state.assert_has_calls(expected_calls["download_state"])
+    def test_retries_then_succeeds(self):
+        self.sicar._get_file_url.side_effect = [
+            FailedToDownloadPolygonException(),
+            httpx.ConnectError("boom"),
+            S3_URL,
+        ]
+        path = self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name)
+        self.assertEqual(path, Path(self.folder.name) / "AC_APPS.zip")
+        self.assertEqual(self.sicar._get_file_url.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
 
-    def test_get_release_dates_success(self):
-        html_content = (
-            b'<div class="listagem-estados">'
-            b'<div class="data-disponibilizacao"><i>04/08/2024</i></div>'
-            b'<button type="button" class="btn-abrir-modal-download-base-poligono"'
-            b'data-estado="AC" data-nome-estado="Acre"></button>'
+    def test_gives_up_after_tries(self):
+        self.sicar._download_file.side_effect = FailedToDownloadPolygonException()
+        self.assertIsNone(
+            self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name, 2)
+        )
+        self.assertEqual(self.sicar._download_file.call_count, 2)
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_not_found_does_not_retry(self):
+        self.sicar._get_file_url.side_effect = PolygonNotFoundException("AC_APP.csv")
+        with self.assertLogs("SICAR", level="WARNING"):
+            self.assertIsNone(
+                self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name)
+            )
+        self.sicar._get_file_url.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_download_country(self):
+        self.sicar.download_state = MagicMock(return_value=Path("x.gpkg"))
+        result = self.sicar.download_country(
+            Polygon.APPS, self.folder.name, 2, 10, 5, file_type="gpkg"
+        )
+        self.assertEqual(result, {state.value: Path("x.gpkg") for state in State})
+        self.sicar.download_state.assert_any_call(
+            state=State.MG,
+            polygon=Polygon.APPS,
+            folder=self.folder.name,
+            tries=2,
+            chunk_size=10,
+            timeout=5,
+            file_type="gpkg",
         )
 
-        mock_response = MagicMock(status_code=httpx.codes.OK, content=html_content)
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._get = MagicMock(return_value=mock_response)
 
-        update_dates = sicar.get_release_dates()
-
-        sicar._get.assert_called_once_with(
-            "https://consultapublica.car.gov.br/publico/estados/downloads"
+class ReleaseDatesTestCase(SicarTestCase):
+    def test_get_release_dates(self):
+        # 1796099697000 ms is 2026-12-01 04:34:57 UTC, 01:34:57 in Brasília.
+        self.sicar._session.get.return_value = response(text="1796099697000")
+        dates = self.sicar.get_release_dates()
+        self.assertEqual(dates, dict.fromkeys(Polygon, "01/12/2026"))
+        self.sicar._session.get.assert_any_call(
+            url=f"{API}/theme/latest-update", params={"theme": "APP"}
         )
 
-        self.assertEqual(update_dates, {State.AC: "04/08/2024"})
+    def test_get_release_dates_uses_brasilia_time(self):
+        # 1796086800000 ms is 2026-12-01 01:00 UTC, still 30/11 in Brasília.
+        self.sicar._session.get.return_value = response(text="1796086800000")
+        self.assertEqual(set(self.sicar.get_release_dates().values()), {"30/11/2026"})
 
-    def test_get_release_dates_failure(self):
-        sicar = Sicar(driver=self.mocked_captcha)
-        sicar._session.get = MagicMock(
-            return_value=MagicMock(status_code=httpx.codes.NOT_FOUND)
-        )
+    def test_get_release_dates_request_failure(self):
+        self.sicar._session.get.return_value = response(httpx.codes.BAD_GATEWAY)
         with self.assertRaises(FailedToGetReleaseDateException):
-            sicar.get_release_dates()
+            self.sicar.get_release_dates()
 
-        sicar._session.get.assert_called_once()
+    def test_get_release_dates_bad_body(self):
+        self.sicar._session.get.return_value = response(text="<html>")
+        with self.assertRaises(FailedToGetReleaseDateException):
+            self.sicar.get_release_dates()

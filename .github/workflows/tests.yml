@@ -27,11 +27,6 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
-      - name: Install OS dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get -y install tesseract-ocr --no-install-recommends --no-upgrade --show-progress
-
       - name: Install requirements
         run: uv sync --all-extras
 
@@ -45,7 +40,7 @@ jobs:
         env:
           COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
         run: |
-          uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py tests/unit/drivers/*.py
+          uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
           uv run coverage report
           uv run coveralls
 

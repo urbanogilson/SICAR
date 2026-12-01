@@ -7,38 +7,40 @@ Classes:
     Sicar: Class representing the Sicar system.
 """
 
-import io
 import logging
 import os
 import random
-import ssl
 import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
-from bs4 import BeautifulSoup
-from PIL import Image, UnidentifiedImageError
 from tqdm import tqdm
 
-from SICAR.drivers import Captcha, Tesseract
 from SICAR.exceptions import (
-    FailedToDownloadCaptchaException,
+    CityNotValidException,
     FailedToDownloadPolygonException,
     FailedToGetReleaseDateException,
+    FileTypeNotValidException,
+    PolygonNotFoundException,
     PolygonNotValidException,
     StateCodeNotValidException,
     UrlNotOkException,
 )
+from SICAR.file_type import FileType
 from SICAR.polygon import Polygon
 from SICAR.state import State
 from SICAR.url import Url
 
 logger = logging.getLogger(__name__)
 
-# Per-chunk read timeout (seconds) for polygon downloads; the SICAR server is slow on big files.
+# Per-chunk read timeout (seconds) for polygon downloads; big states take a while to stream.
 _DEFAULT_DOWNLOAD_TIMEOUT = 60
+
+# Release dates are published in Brasília time, which has had no daylight saving since 2019.
+_BRASILIA = timezone(timedelta(hours=-3))
 
 
 class Sicar(Url):
@@ -49,61 +51,22 @@ class Sicar(Url):
 
     It inherits from the Url class to provide access to URLs related to the Sicar system.
 
-    Attributes:
-        _driver (Captcha): The driver used for handling captchas. Default is Tesseract.
+    Files are served from pre-signed object storage URLs handed out by the public
+    consultation API (https://consulta.car.gov.br/geoservices), so no captcha is involved.
     """
 
-    # SICAR captchas are always 5 alphanumeric characters.
-    _CAPTCHA_LENGTH = 5
-
-    def __init__(
-        self,
-        driver: type[Captcha] = Tesseract,
-        headers: dict[str, str] | None = None,
-    ) -> None:
+    def __init__(self, headers: dict[str, str] | None = None) -> None:
         """
         Initialize an instance of the Sicar class.
 
         Parameters:
-            driver (Captcha): The driver used for handling captchas. Default is Tesseract.
             headers (Dict): Additional headers for HTTP requests. Default is None.
 
         Returns:
             None
         """
-        self._driver = driver()
         self._create_session(headers=headers)
-        self._initialize_cookies()
-
-    def _parse_release_dates(self, response: bytes) -> dict[State, str]:
-        """
-        Parse raw html getting states and release date.
-
-        Parameters:
-            response (bytes): The request content as byte string containing html page from SICAR with release dates per state
-
-        Returns:
-            Dict: A dict containing state sign as keys and parsed update date as value.
-        """
-        html_content = response.decode("utf-8")
-
-        soup = BeautifulSoup(html_content, "html.parser")
-
-        state_dates = {}
-
-        for state_block in soup.find_all("div", class_="listagem-estados"):
-            button_tag = state_block.find(
-                "button", class_="btn-abrir-modal-download-base-poligono"
-            )
-            state = button_tag.get("data-estado") if button_tag else None
-
-            date_tag = state_block.find("div", class_="data-disponibilizacao")
-            date = date_tag.get_text(strip=True) if date_tag else None
-
-            if isinstance(state, str) and state in {s.value for s in State} and date:
-                state_dates[State(state)] = date
-
-        return state_dates
+        self._cities: dict[State, dict[str, int]] = {}
 
     def _create_session(self, headers: dict[str, str] | None = None) -> None:
         """
@@ -112,43 +75,22 @@ class Sicar(Url):
         Parameters:
             headers (Dict): Additional headers for the session. Default is None.
 
-        Note:
-            The connection is pinned to TLS 1.2 with a specific cipher suite for compatibility with
-            the SICAR server, which does not negotiate newer defaults. Server certificates are still
-            verified against the system CA bundle (hostname and chain validation), so the connection
-            is protected against man-in-the-middle attacks.
-
         Returns:
             None
         """
-
-        context = ssl.create_default_context()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.maximum_version = ssl.TLSVersion.TLSv1_2
-        context.set_ciphers("RSA+AESGCM:RSA+AES:!aNULL:!MD5:!DSS")
-
-        self._session = httpx.Client(verify=context)
+        self._session = httpx.Client()
         self._session.headers.update(
             headers
             if isinstance(headers, dict)
             else {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
                 "Accept-Encoding": "gzip, deflate, br",
+                # The API server drops idle keep-alive connections while a long download streams
+                # from object storage, so reusing them fails with "Server disconnected".
                 "Connection": "close",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                "Accept": "application/json, text/plain, */*",
             }
         )
-
-    def _initialize_cookies(self) -> None:
-        """
-        Initialize cookies by making the initial request and accepting any redirections.
-
-        This method is intended to be called in the constructor to set up the session cookies.
-
-        Returns:
-            None
-        """
-        self._get(self._INDEX)
 
     def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         """
@@ -156,200 +98,440 @@ class Sicar(Url):
 
         Parameters:
             url (str): The URL to send the GET request to.
-            *args: Variable-length positional arguments.
-            **kwargs: Variable-length keyword arguments.
+            **kwargs: Variable-length keyword arguments forwarded to `httpx.Client.get`.
 
         Returns:
-            requests.Response: The response from the GET request.
+            httpx.Response: The response from the GET request.
 
         Raises:
-            UrlNotOkException: If the response from the GET request is not OK (status code is not 200).
+            UrlNotOkException: If the request fails or the response status code is not 200 OK.
         """
-        response = self._session.get(url=url, **kwargs)
+        try:
+            response = self._session.get(url=url, **kwargs)
+        except httpx.HTTPError as error:
+            raise UrlNotOkException(url) from error
 
-        if response.status_code not in [httpx.codes.OK, httpx.codes.FOUND]:
+        if response.status_code != httpx.codes.OK:
             raise UrlNotOkException(url)
 
         return response
 
-    def _download_captcha(self) -> Image.Image:
+    @staticmethod
+    def _parse_state(state: State | str) -> State:
         """
-        Download a captcha image from the SICAR system.
+        Convert a state code to a `State`.
+
+        Parameters:
+            state (State | str): A `State` or a state abbreviation such as "MG".
 
         Returns:
-            Image: The captcha image.
+            State: The parsed state.
 
         Raises:
-            FailedToDownloadCaptchaException: If the captcha image fails to download.
+            StateCodeNotValidException: If the state code is not valid.
         """
-        url = f"{self._RECAPTCHA}?{urlencode({'id': int(random.random() * 1000000)})}"
-        response = self._get(url)
-
-        if response.status_code != httpx.codes.OK:
-            raise FailedToDownloadCaptchaException()
-
+        if isinstance(state, State):
+            return state
         try:
-            captcha = Image.open(io.BytesIO(response.content))
-        except UnidentifiedImageError as error:
-            raise FailedToDownloadCaptchaException() from error
+            return State(state.upper())
+        except ValueError as error:
+            raise StateCodeNotValidException(state) from error
 
-        return captcha
+    @staticmethod
+    def _parse_polygon(polygon: Polygon | str) -> Polygon:
+        """
+        Convert a polygon name to a `Polygon`.
 
-    def _download_polygon(
+        Parameters:
+            polygon (Polygon | str): A `Polygon` or a polygon value such as "APPS".
+
+        Returns:
+            Polygon: The parsed polygon.
+
+        Raises:
+            PolygonNotValidException: If the polygon is not valid.
+        """
+        if isinstance(polygon, Polygon):
+            return polygon
+        try:
+            return Polygon(polygon.upper())
+        except ValueError as error:
+            raise PolygonNotValidException(polygon) from error
+
+    @staticmethod
+    def _parse_file_type(file_type: FileType | str) -> FileType:
+        """
+        Convert a file type name to a `FileType`.
+
+        Parameters:
+            file_type (FileType | str): A `FileType` or a name such as "gpkg".
+
+        Returns:
+            FileType: The parsed file type.
+
+        Raises:
+            FileTypeNotValidException: If the file type is not valid.
+        """
+        if isinstance(file_type, FileType):
+            return file_type
+        try:
+            return FileType(file_type.upper())
+        except ValueError as error:
+            raise FileTypeNotValidException(file_type) from error
+
+    @staticmethod
+    def _theme(polygon: Polygon, file_type: FileType) -> str:
+        """
+        Name SICAR uses for a polygon in its file names.
+
+        The CSV and GeoPackage files call the permanent preservation area "APP", while the
+        shapefiles call it "APPS"; every other polygon uses its enum value in both.
+
+        Parameters:
+            polygon (Polygon): The polygon.
+            file_type (FileType): The file type being requested.
+
+        Returns:
+            str: The theme name used by SICAR.
+        """
+        if polygon is Polygon.APPS and file_type is not FileType.SHAPEFILE:
+            return "APP"
+        return polygon.value
+
+    @staticmethod
+    def _normalize(name: str) -> str:
+        """
+        Normalize a city name for accent- and case-insensitive comparison.
+
+        Parameters:
+            name (str): The city name.
+
+        Returns:
+            str: The name without accents, casefolded, and with collapsed whitespace.
+        """
+        decomposed = unicodedata.normalize("NFKD", name)
+        stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
+        return " ".join(stripped.casefold().split())
+
+    def get_cities(self, state: State | str) -> dict[str, int]:
+        """
+        Get the cities of a state.
+
+        Parameters:
+            state (State | str): The state. It can be either a `State` enum value or a string representing the state's abbreviation.
+
+        Returns:
+            dict[str, int]: A dict mapping each city name, as SICAR spells it, to its IBGE code.
+
+        Raises:
+            StateCodeNotValidException: If the state code is not valid.
+            UrlNotOkException: If the city list fails to load.
+        """
+        state = self._parse_state(state)
+
+        if state not in self._cities:
+            response = self._get(f"{self._CITIES}/{state.value}")
+            self._cities[state] = {city["name"]: city["id"] for city in response.json()}
+
+        return dict(self._cities[state])
+
+    def _resolve_city(self, state: State, city: str | int) -> str:
+        """
+        Find the official name of a city, as used in SICAR file names.
+
+        Parameters:
+            state (State): The state the city belongs to.
+            city (str | int): The city name (accents and case are ignored) or its IBGE code.
+
+        Returns:
+            str: The city name exactly as SICAR spells it.
+
+        Raises:
+            CityNotValidException: If the city does not exist in the state.
+        """
+        cities = self.get_cities(state)
+
+        if isinstance(city, int):
+            for name, code in cities.items():
+                if code == city:
+                    return name
+            raise CityNotValidException(state.value, city)
+
+        if city in cities:
+            return city
+
+        wanted = self._normalize(city)
+        for name in cities:
+            if self._normalize(name) == wanted:
+                return name
+
+        raise CityNotValidException(state.value, city)
+
+    def _get_file_url(
         self,
         state: State,
         polygon: Polygon,
-        captcha: str,
-        folder: Path | str,
+        file_type: FileType,
+        city: str | None = None,
+    ) -> str:
+        """
+        Ask SICAR for a pre-signed URL to download a file.
+
+        Parameters:
+            state (State): The state.
+            polygon (Polygon): The polygon.
+            file_type (FileType): The file type.
+            city (str | None): The official city name, or None for the whole state.
+
+        Returns:
+            str: A pre-signed URL, valid for about an hour.
+
+        Raises:
+            PolygonNotFoundException: If SICAR has no such file.
+            FailedToDownloadPolygonException: If the API fails or returns something unexpected.
+        """
+        theme = self._theme(polygon, file_type)
+
+        if file_type is FileType.SHAPEFILE:
+            file_name = f"{state.value}/{theme}.zip"
+            url = self._SHAPEFILE_URL
+            params = {"uf": state.value, "tema": theme}
+        else:
+            prefix = f"{state.value}_{city}" if city else state.value
+            file_name = f"{prefix}_{theme}.{file_type.extension}"
+            url = self._DOWNLOAD_URL
+            params = {"fileName": file_name, "typeFile": file_type.extension}
+
+        response = self._session.get(url, params=params)
+
+        if response.status_code == httpx.codes.NOT_FOUND:
+            raise PolygonNotFoundException(file_name)
+
+        file_url = response.text.strip()
+
+        if response.status_code != httpx.codes.OK or not file_url.startswith(
+            "https://"
+        ):
+            raise FailedToDownloadPolygonException()
+
+        return file_url
+
+    def _download_file(
+        self,
+        url: str,
+        path: Path,
+        description: str,
         chunk_size: int = 1024,
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
     ) -> Path:
         """
-        Download polygon for the specified state.
+        Stream a file to disk with a progress bar.
+
+        The file is written next to its destination with a ".part" suffix and renamed once
+        complete, so an interrupted download never leaves a truncated file behind.
 
         Parameters:
-            state (State | str): The state for which to download the files. It can be either a `State` enum value or a string representing the state's abbreviation.
-            polygon (Polygon | str): The polygon to download.
-            captcha (str): The captcha value for verification.
-            folder (str): The folder path where the polygon will be saved.
+            url (str): The URL to download.
+            path (Path): Where to save the file.
+            description (str): Label for the progress bar.
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
-            timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
+            timeout (float, optional): The per-request timeout, in seconds. Defaults to 60.
 
         Returns:
-            Path: The path to the downloaded polygon.
+            Path: The path to the downloaded file.
 
         Raises:
-            FailedToDownloadPolygonException: If the polygon download fails.
-
-        Note:
-            This method performs the polygon download by making a GET request to the polygon URL with the specified
-            state code and captcha. The response is then streamed and saved to a file in chunks. A progress bar is displayed
-            during the download. The downloaded file path is returned. Transport errors (timeouts, dropped connections)
-            are raised as `FailedToDownloadPolygonException` so callers can retry.
+            FailedToDownloadPolygonException: If the download fails. Transport errors
+                (timeouts, dropped connections) are wrapped too, so callers can retry.
         """
-
-        query = urlencode(
-            {"idEstado": state.value, "tipoBase": polygon.value, "ReCaptcha": captcha}
-        )
-
-        path = Path(os.path.join(folder, f"{state.value}_{polygon.value}")).with_suffix(
-            ".zip"
-        )
+        partial = path.with_name(f"{path.name}.part")
 
         try:
-            with self._session.stream(
-                "GET", f"{self._DOWNLOAD_BASE}?{query}", timeout=timeout
-            ) as response:
+            with self._session.stream("GET", url, timeout=timeout) as response:
                 if response.status_code != httpx.codes.OK:
                     raise FailedToDownloadPolygonException()
 
                 content_length = int(response.headers.get("Content-Length", 0))
 
-                content_type = response.headers.get("Content-Type", "")
-
-                if content_length == 0 or not content_type.startswith(
-                    "application/zip"
-                ):
-                    raise FailedToDownloadPolygonException()
-
-                with open(path, "wb") as fd:
-                    with tqdm(
-                        total=content_length,
+                with (
+                    open(partial, "wb") as fd,
+                    tqdm(
+                        total=content_length or None,
                         unit="iB",
                         unit_scale=True,
-                        desc=f"Downloading polygon '{polygon.value}' for state '{state.value}'",
-                    ) as progress_bar:
-                        for chunk in response.iter_bytes():
-                            fd.write(chunk)
-                            progress_bar.update(len(chunk))
+                        desc=description,
+                    ) as progress_bar,
+                ):
+                    for chunk in response.iter_bytes(chunk_size):
+                        fd.write(chunk)
+                        progress_bar.update(len(chunk))
+
+            os.replace(partial, path)
         except httpx.HTTPError as error:
             raise FailedToDownloadPolygonException() from error
+        finally:
+            partial.unlink(missing_ok=True)
+
         return path
+
+    def _download(
+        self,
+        state: State,
+        polygon: Polygon,
+        file_type: FileType,
+        folder: Path | str,
+        city: str | None,
+        tries: int,
+        chunk_size: int,
+        timeout: float,
+    ) -> Path | None:
+        """
+        Download a file, retrying on transient failures.
+
+        Parameters:
+            state (State): The state.
+            polygon (Polygon): The polygon.
+            file_type (FileType): The file type.
+            folder (Path | str): The folder where the file will be saved.
+            city (str | None): The official city name, or None for the whole state.
+            tries (int): The number of attempts.
+            chunk_size (int): The size of each chunk to download.
+            timeout (float): The per-request timeout, in seconds.
+
+        Returns:
+            Path | None: The path to the downloaded file, or None if SICAR has no such file
+                or every attempt failed.
+        """
+        Path(folder).mkdir(parents=True, exist_ok=True)
+
+        prefix = f"{state.value}_{city}" if city else state.value
+        path = Path(folder) / f"{prefix}_{polygon.value}.{file_type.extension}"
+        info = f"'{polygon.value}' ({file_type.value}) for '{city + '/' if city else ''}{state.value}'"
+
+        for attempt in range(1, tries + 1):
+            try:
+                logger.debug("[%02d] - Requesting %s", attempt, info)
+                url = self._get_file_url(state, polygon, file_type, city)
+                return self._download_file(
+                    url,
+                    path,
+                    description=f"Downloading {info}",
+                    chunk_size=chunk_size,
+                    timeout=timeout,
+                )
+            except PolygonNotFoundException as error:
+                logger.warning("%s", error)
+                return None
+            except (FailedToDownloadPolygonException, httpx.HTTPError) as error:
+                logger.debug("[%02d] - %s when requesting %s", attempt, error, info)
+                if attempt < tries:
+                    time.sleep(attempt + random.random())
+
+        return None
 
     def download_state(
         self,
         state: State | str,
         polygon: Polygon | str,
         folder: Path | str = Path("temp"),
-        tries: int = 25,
+        tries: int = 3,
         chunk_size: int = 1024,
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+        *,
+        file_type: FileType | str = FileType.SHAPEFILE,
     ) -> Path | None:
         """
-        Download the polygon or other output format for the specified state.
+        Download a polygon for the specified state.
 
         Parameters:
             state (State | str): The state for which to download the files. It can be either a `State` enum value or a string representing the state's abbreviation.
             polygon (Polygon | str): The polygon to download the files. It can be either a `Polygon` enum value or a string representing the polygon's.
             folder (Path | str, optional): The folder path where the downloaded data will be saved. Defaults to "temp".
-            tries (int, optional): The number of attempts to download the data. Defaults to 25.
+            tries (int, optional): The number of attempts to download the data. Defaults to 3.
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
+            file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
 
         Returns:
-            Path | None: The path to the downloaded data if successful, or None if download fails.
+            Path | None: The path to the downloaded data (named "<UF>_<POLYGON>.<ext>"), or None if
+                SICAR has no such file or the download fails after the specified number of tries.
 
         Note:
-            This method attempts to download the polygon for the specified state.
-            It tries multiple times, using a captcha for verification. The downloaded data is saved to the specified folder.
-            The method returns the path to the downloaded data if successful, or None if the download fails after the specified number of tries.
             Enable per-attempt diagnostics by configuring logging (e.g. `logging.basicConfig(level=logging.DEBUG)`).
         """
-        if isinstance(state, str):
-            try:
-                state = State(state.upper())
-            except ValueError as error:
-                raise StateCodeNotValidException(state) from error
+        return self._download(
+            state=self._parse_state(state),
+            polygon=self._parse_polygon(polygon),
+            file_type=self._parse_file_type(file_type),
+            folder=folder,
+            city=None,
+            tries=tries,
+            chunk_size=chunk_size,
+            timeout=timeout,
+        )
 
-        if isinstance(polygon, str):
-            try:
-                polygon = Polygon(polygon.upper())
-            except ValueError as error:
-                raise PolygonNotValidException(polygon) from error
+    def download_city(
+        self,
+        state: State | str,
+        city: str | int,
+        polygon: Polygon | str,
+        folder: Path | str = Path("temp"),
+        tries: int = 3,
+        chunk_size: int = 1024,
+        timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+        *,
+        file_type: FileType | str = FileType.GPKG,
+    ) -> Path | None:
+        """
+        Download a polygon for the specified city.
 
-        Path(folder).mkdir(parents=True, exist_ok=True)
+        Parameters:
+            state (State | str): The state the city belongs to. It can be either a `State` enum value or a string representing the state's abbreviation.
+            city (str | int): The city name (accents and case are ignored, e.g. "macapa") or its IBGE code (e.g. 1600303). See `get_cities`.
+            polygon (Polygon | str): The polygon to download the files. It can be either a `Polygon` enum value or a string representing the polygon's.
+            folder (Path | str, optional): The folder path where the downloaded data will be saved. Defaults to "temp".
+            tries (int, optional): The number of attempts to download the data. Defaults to 3.
+            chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
+            timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
+            file_type (FileType | str, optional): The file format: CSV (attributes only) or GPKG. Defaults to GPKG.
 
-        captcha = ""
-        info = f"'{polygon.value}' for '{state.value}'"
+        Returns:
+            Path | None: The path to the downloaded data (named "<UF>_<City>_<POLYGON>.<ext>"), or None if
+                SICAR has no such file or the download fails after the specified number of tries.
 
-        while tries > 0:
-            try:
-                captcha = self._driver.get_captcha(self._download_captcha())
+        Raises:
+            CityNotValidException: If the city does not exist in the state.
+            FileTypeNotValidException: If the file type is SHAPEFILE, which SICAR only publishes per state.
+        """
+        state = self._parse_state(state)
+        polygon = self._parse_polygon(polygon)
+        file_type = self._parse_file_type(file_type)
 
-                if len(captcha) == self._CAPTCHA_LENGTH:
-                    logger.debug(
-                        "[%02d] - Requesting %s with captcha '%s'", tries, info, captcha
-                    )
+        if file_type is FileType.SHAPEFILE:
+            raise FileTypeNotValidException(
+                file_type.value, "is only available per state, not per city"
+            )
 
-                    return self._download_polygon(
-                        state=state,
-                        polygon=polygon,
-                        captcha=captcha,
-                        folder=folder,
-                        chunk_size=chunk_size,
-                        timeout=timeout,
-                    )
-                logger.debug(
-                    "[%02d] - Invalid captcha '%s' to request %s", tries, captcha, info
-                )
-            except (
-                FailedToDownloadCaptchaException,
-                FailedToDownloadPolygonException,
-            ) as error:
-                logger.debug("[%02d] - %s when requesting %s", tries, error, info)
-            finally:
-                tries -= 1
-                time.sleep(random.random() + random.random())
-
-        return None
+        return self._download(
+            state=state,
+            polygon=polygon,
+            file_type=file_type,
+            folder=folder,
+            city=self._resolve_city(state, city),
+            tries=tries,
+            chunk_size=chunk_size,
+            timeout=timeout,
+        )
 
     def download_country(
         self,
         polygon: Polygon | str,
         folder: Path | str = Path("brazil"),
-        tries: int = 25,
+        tries: int = 3,
         chunk_size: int = 1024,
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+        *,
+        file_type: FileType | str = FileType.SHAPEFILE,
     ) -> dict[str, Path | None]:
         """
         Download polygon for the entire country.
@@ -357,41 +539,49 @@ class Sicar(Url):
         Parameters:
             polygon (Polygon | str): The polygon to download the files. It can be either a `Polygon` enum value or a string representing the polygon's.
             folder (Path | str, optional): The folder path where the downloaded files will be saved. Defaults to 'brazil'.
-            tries (int, optional): The number of download attempts allowed per state. Defaults to 25.
+            tries (int, optional): The number of download attempts allowed per state. Defaults to 3.
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to each download stream. Defaults to 60.
+            file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
 
         Returns:
             dict[str, Path | None]: A dictionary mapping each state abbreviation to the path of the
                 downloaded data, or None if the download failed for that state.
         """
-        result: dict[str, Path | None] = {}
-        for state in State:
-            Path(os.path.join(folder, state.value)).mkdir(parents=True, exist_ok=True)
-
-            result[state.value] = self.download_state(
+        return {
+            state.value: self.download_state(
                 state=state,
                 polygon=polygon,
                 folder=folder,
                 tries=tries,
                 chunk_size=chunk_size,
                 timeout=timeout,
+                file_type=file_type,
             )
+            for state in State
+        }
 
-        return result
-
-    def get_release_dates(self) -> dict[State, str]:
+    def get_release_dates(self) -> dict[Polygon, str]:
         """
-        Get release date for each state in SICAR system.
+        Get the release date of each polygon in SICAR.
 
         Returns:
-            Dict: A dict containing state sign as keys and release date as string in dd/mm/yyyy format.
+            dict[Polygon, str]: A dict mapping each polygon to its release date in dd/mm/yyyy format (Brasília time).
 
         Raises:
-            FailedToGetReleaseDateException: If the page with release date fails to load.
+            FailedToGetReleaseDateException: If a release date fails to load or cannot be parsed.
         """
+        dates = {}
         try:
-            response = self._get(f"{self._RELEASE_DATE}")
-            return self._parse_release_dates(response.content)
-        except UrlNotOkException as error:
+            for polygon in Polygon:
+                response = self._get(
+                    self._RELEASE_DATE,
+                    params={"theme": self._theme(polygon, FileType.CSV)},
+                )
+                timestamp = int(response.text.strip()) / 1000
+                dates[polygon] = datetime.fromtimestamp(timestamp, _BRASILIA).strftime(
+                    "%d/%m/%Y"
+                )
+        except (UrlNotOkException, ValueError) as error:
             raise FailedToGetReleaseDateException() from error
+        return dates

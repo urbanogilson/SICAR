@@ -1,9 +1,11 @@
 import unittest
 
 from SICAR.exceptions import (
-    FailedToDownloadCaptchaException,
+    CityNotValidException,
     FailedToDownloadPolygonException,
     FailedToGetReleaseDateException,
+    FileTypeNotValidException,
+    PolygonNotFoundException,
     PolygonNotValidException,
     StateCodeNotValidException,
     UrlNotOkException,
@@ -29,10 +31,24 @@ class ExceptionTestCase(unittest.TestCase):
             raise PolygonNotValidException(state)
         self.assertEqual(str(context.exception), f"Polygon {state} not valid!")
 
-    def test_failed_to_download_captcha_exception(self):
-        with self.assertRaises(FailedToDownloadCaptchaException) as context:
-            raise FailedToDownloadCaptchaException()
-        self.assertEqual(str(context.exception), "Failed to download captcha!")
+    def test_file_type_not_valid_exception(self):
+        self.assertEqual(
+            str(FileTypeNotValidException("PDF")), "File type PDF not valid!"
+        )
+        self.assertEqual(
+            str(FileTypeNotValidException("SHP", "is only available per state")),
+            "File type SHP is only available per state!",
+        )
+
+    def test_city_not_valid_exception(self):
+        error = CityNotValidException("AP", "Belém")
+        self.assertEqual((error.state, error.city), ("AP", "Belém"))
+        self.assertEqual(str(error), "City Belém not found in state AP!")
+
+    def test_polygon_not_found_exception(self):
+        error = PolygonNotFoundException("AC_APP.csv")
+        self.assertEqual(error.file_name, "AC_APP.csv")
+        self.assertEqual(str(error), "File AC_APP.csv not found in SICAR!")
 
     def test_failed_to_download_polygon_exception(self):
         with self.assertRaises(FailedToDownloadPolygonException) as context:

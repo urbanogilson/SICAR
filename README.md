@@ -2,7 +2,7 @@
 
 [English](README.md) | [Português (BR)](README.pt-br.md)
 
-This tool is designed for students, researchers, data scientists, or anyone who would like to have access to [SICAR](https://car.gov.br/publico/imoveis/index) files.
+This tool is designed for students, researchers, data scientists, or anyone who would like to have access to [SICAR](https://consulta.car.gov.br/geoservices) files.
 
 ## Badges
 
@@ -15,10 +15,10 @@ This tool is designed for students, researchers, data scientists, or anyone who 
 
 ## Features
 
-- Download polygon
-- Download state
-- Download the entire country
-- Tesseract, and PaddleOCR (Optional) drivers to automatically detect captcha
+- Download a polygon for a state, a city, or the entire country
+- Shapefile (zip), GeoPackage, and CSV formats
+- List the cities of a state
+- Get the release date of each polygon
 
 ## Installation
 
@@ -36,12 +36,6 @@ Or with pip:
 pip install "git+https://github.com/urbanogilson/SICAR"
 ```
 
-Prerequisite:
-
-[Google Tesseract OCR](https://github.com/tesseract-ocr/tesseract) (additional info on how to install the engine on Linux, Mac OSX, and Windows).
-
-Optional: [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (additional info on how to install the engine on Linux, Mac OSX, and Windows).
-
 If you don't want to install dependencies on your computer or don't know how to install them, we strongly recommend [Google Colab](#run-with-google-colab).
 
 ## Documentation
@@ -53,86 +47,49 @@ If you don't want to install dependencies on your computer or don't know how to 
 ## Usage/Examples
 
 ```python
-from SICAR import Sicar, State, Polygon
+from SICAR import FileType, Polygon, Sicar, State
 import pprint
 
 # Create Sicar instance
 car = Sicar()
 
-# Get release data dates
-state_dates = car.get_release_dates()
-pprint.pprint(state_dates)
-# {<State.AC: 'AC'>: '02/08/2026',
-#  <State.AL: 'AL'>: '03/07/2026',
-#  <State.AM: 'AM'>: '01/07/2026',
-#  <State.AP: 'AP'>: '02/08/2026',
-#  <State.BA: 'BA'>: '02/08/2026',
-#  <State.CE: 'CE'>: '01/08/2026',
-#  <State.DF: 'DF'>: '02/07/2026',
-#  <State.ES: 'ES'>: '03/07/2026',
-#  <State.GO: 'GO'>: '01/07/2026',
-#  <State.MA: 'MA'>: '02/08/2026',
-#  <State.MG: 'MG'>: '04/06/2026',
-#  <State.MS: 'MS'>: '02/07/2026',
-#  <State.MT: 'MT'>: '01/08/2026',
-#  <State.PA: 'PA'>: '19/07/2026',
-#  <State.PB: 'PB'>: '03/07/2026',
-#  <State.PE: 'PE'>: '01/08/2026',
-#  <State.PI: 'PI'>: '01/08/2026',
-#  <State.PR: 'PR'>: '02/08/2026',
-#  <State.RJ: 'RJ'>: '01/08/2026',
-#  <State.RN: 'RN'>: '01/08/2026',
-#  <State.RO: 'RO'>: '01/07/2026',
-#  <State.RR: 'RR'>: '02/08/2026',
-#  <State.RS: 'RS'>: '01/08/2026',
-#  <State.SC: 'SC'>: '02/08/2026',
-#  <State.SE: 'SE'>: '03/07/2026',
-#  <State.SP: 'SP'>: '02/06/2026',
-#  <State.TO: 'TO'>: '02/07/2026'}
+# Get the release date of each polygon
+pprint.pprint(car.get_release_dates())
+# {<Polygon.AREA_PROPERTY: 'AREA_IMOVEL'>: '01/12/2026',
+#  <Polygon.APPS: 'APPS'>: '01/12/2026',
+#  ...
+#  <Polygon.LEGAL_RESERVE: 'RESERVA_LEGAL'>: '01/12/2026'}
 
-# Download APPS polygon for the PA state
+# Download the APPS polygon for the PA state (zipped shapefile by default)
 car.download_state(State.PA, Polygon.APPS)
+
+# Same data as a GeoPackage, or as a CSV
+car.download_state(State.PA, Polygon.APPS, file_type=FileType.GPKG)
+car.download_state("PA", "APPS", file_type="csv")
+
+# List the cities of a state (name -> IBGE code)
+pprint.pprint(car.get_cities(State.AP))
+# {'Amapá': 1600105, 'Calçoene': 1600204, ..., 'Macapá': 1600303, ...}
+
+# Download a city by name (accents and case are ignored) or by IBGE code
+car.download_city(State.AP, "macapa", Polygon.LEGAL_RESERVE)
+car.download_city(State.AP, 1600303, Polygon.LEGAL_RESERVE, file_type=FileType.CSV)
+
+# Download a polygon for every state
+car.download_country(Polygon.LEGAL_RESERVE, folder="brazil")
 ```
 
-### OCR drivers
+### File formats
 
-[Optical character recognition (OCR)](https://en.wikipedia.org/wiki/Optical_character_recognition) drivers are used to recognize characters in a captcha.
+| `FileType` | File | State | City | Notes |
+|------------|------|:-----:|:----:|-------|
+| `SHAPEFILE` | `.zip` | ✅ (default) | ❌ | ESRI shapefile |
+| `GPKG` | `.gpkg` | ✅ | ✅ (default) | OGC GeoPackage |
+| `CSV` | `.csv` | ✅ | ✅ | Attributes only, no geometry. Semicolon-separated, decimal comma |
 
-We currently have two options for automating the download process.
+Files are saved as `<UF>_<POLYGON>.<ext>` for states and `<UF>_<City>_<POLYGON>.<ext>` for cities. If SICAR has no data for the request (for example, a city without a given polygon), the download methods return `None` and log a warning.
 
-#### [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) (Default)
-
-```python
-from SICAR import Sicar, State, Polygon
-from SICAR.drivers import Tesseract
-
-# Create Sicar instance using Tesseract OCR
-car = Sicar(driver=Tesseract)
-
-# Download a state
-car.download_state(State.SP, Polygon.LEGAL_RESERVE, folder="SICAR/SP")
-```
-
-#### [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)
-
-Install SICAR including the Paddle dependencies
-
-```bash
-uv add "SICAR[paddle] @ git+https://github.com/urbanogilson/SICAR"
-# or
-pip install "SICAR[paddle] @ git+https://github.com/urbanogilson/SICAR"
-```
-
-```python
-from SICAR import Sicar, State, Polygon
-from SICAR.drivers import Paddle
-
-# Create Sicar instance using PaddleOCR
-car = Sicar(driver=Paddle)
-
-# Download a state
-car.download_state(State.AM, Polygon.CONSOLIDATED_AREA, folder="SICAR/AM")
-```
+Set `logging.basicConfig(level=logging.DEBUG)` to see each download attempt.
 
 ### Run with Google Colab
 
@@ -161,9 +118,8 @@ or pass a script through `STDIN`
 ```sh
 docker run -i -v $(pwd):/sicar urbanogilson/sicar:latest -<<EOF
 from SICAR import Sicar, State, Polygon
-from SICAR.drivers import Paddle
 
-car = Sicar(driver=Paddle)
+car = Sicar()
 
 car.download_state(state='MG', polygon=Polygon.CONSOLIDATED_AREA, folder='MG')
 EOF
@@ -195,7 +151,7 @@ Optional: Make an external directory to store the downloaded data and use a volu
 ## Acknowledgements
 
 - [Sicar - Sistema Nacional de Cadastro Ambiental Rural](https://www.car.gov.br/)
-- [Sicar - Base de Downloads](https://consultapublica.car.gov.br/publico/estados/downloads)
+- [Sicar - Base de Downloads](https://consulta.car.gov.br/geoservices)
 
 ## Roadmap
 
@@ -217,7 +173,7 @@ Run the checks and tests:
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
-uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py tests/unit/drivers/*.py
+uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
 ```
 
 Alternatively, a fully configured development environment is available using [Visual Studio Code Dev Containers](https://code.visualstudio.com/docs/remote/containers).

@@ -1,16 +1,20 @@
 import unittest
 
-from SICAR import Polygon
+from SICAR.url import Url
 
 
-class PolygonTestCase(unittest.TestCase):
-    def test_enum_values(self):
-        self.assertEqual(Polygon.AREA_PROPERTY, "AREA_IMOVEL")
-        self.assertEqual(Polygon.APPS, "APPS")
-        self.assertEqual(Polygon.NATIVE_VEGETATION, "VEGETACAO_NATIVA")
-        self.assertEqual(Polygon.CONSOLIDATED_AREA, "AREA_CONSOLIDADA")
-        self.assertEqual(Polygon.AREA_FALL, "AREA_POUSIO")
-        self.assertEqual(Polygon.HYDROGRAPHY, "HIDROGRAFIA")
-        self.assertEqual(Polygon.RESTRICTED_USE, "USO_RESTRITO")
-        self.assertEqual(Polygon.ADMINISTRATIVE_SERVICE, "SERVIDAO_ADMINISTRATIVA")
-        self.assertEqual(Polygon.LEGAL_RESERVE, "RESERVA_LEGAL")
+class UrlTestCase(unittest.TestCase):
+    def test_urls(self):
+        self.assertEqual(Url._BASE, "https://consulta.car.gov.br")
+        self.assertEqual(Url._API, "https://consulta.car.gov.br/api")
+        self.assertEqual(
+            Url._DOWNLOAD_URL,
+            "https://consulta.car.gov.br/api/downloadBase/get-url-file-s3",
+        )
+        self.assertEqual(Url._SHAPEFILE_URL, "https://consulta.car.gov.br/api/geo/zip")
+        self.assertEqual(
+            Url._CITIES, "https://consulta.car.gov.br/api/state/getCitiesByUf"
+        )
+        self.assertEqual(
+            Url._RELEASE_DATE, "https://consulta.car.gov.br/api/theme/latest-update"
+        )
