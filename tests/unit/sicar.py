@@ -62,7 +62,7 @@ class SessionTestCase(unittest.TestCase):
         sicar = Sicar()
         client.assert_called_once_with()
         headers = sicar._session.headers.update.call_args.args[0]
-        self.assertEqual(headers["Connection"], "close")
+        self.assertNotIn("Connection", headers)
         self.assertIn("User-Agent", headers)
 
     @patch("httpx.Client")
@@ -81,13 +81,27 @@ class GetTestCase(SicarTestCase):
             self.sicar._session.get.return_value,
         )
         self.sicar._session.get.assert_called_once_with(
-            url="https://example.com", params={"a": 1}
+            "https://example.com", params={"a": 1}
         )
 
     def test_get_bad_status(self):
         self.sicar._session.get.return_value = response(httpx.codes.NOT_FOUND)
         with self.assertRaises(UrlNotOkException):
             self.sicar._get("https://example.com")
+
+    def test_get_retries_dropped_connection_once(self):
+        self.sicar._session.get.side_effect = [
+            httpx.RemoteProtocolError("Server disconnected"),
+            response(),
+        ]
+        self.sicar._get("https://example.com")
+        self.assertEqual(self.sicar._session.get.call_count, 2)
+
+    def test_get_dropped_connection_twice(self):
+        self.sicar._session.get.side_effect = httpx.RemoteProtocolError("boom")
+        with self.assertRaises(UrlNotOkException):
+            self.sicar._get("https://example.com")
+        self.assertEqual(self.sicar._session.get.call_count, 2)
 
     def test_get_transport_error(self):
         self.sicar._session.get.side_effect = httpx.ConnectError("boom")
@@ -142,9 +156,7 @@ class CitiesTestCase(SicarTestCase):
         self.assertEqual(self.sicar.get_cities("ap"), expected)
         cities = self.sicar.get_cities(State.AP)
         self.assertEqual(cities, expected)
-        self.sicar._session.get.assert_called_once_with(
-            url=f"{API}/state/getCitiesByUf/AP"
-        )
+        self.sicar._session.get.assert_called_once_with(f"{API}/state/getCitiesByUf/AP")
         cities.clear()
         self.assertEqual(self.sicar.get_cities(State.AP), expected)
 
@@ -341,7 +353,7 @@ class ReleaseDatesTestCase(SicarTestCase):
         dates = self.sicar.get_release_dates()
         self.assertEqual(dates, dict.fromkeys(Polygon, "01/12/2026"))
         self.sicar._session.get.assert_any_call(
-            url=f"{API}/theme/latest-update", params={"theme": "APP"}
+            f"{API}/theme/latest-update", params={"theme": "APP"}
         )
 
     def test_get_release_dates_uses_brasilia_time(self):

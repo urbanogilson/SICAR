@@ -12,6 +12,7 @@ import os
 import random
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -85,12 +86,29 @@ class Sicar(Url):
             else {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
                 "Accept-Encoding": "gzip, deflate, br",
-                # The API server drops idle keep-alive connections while a long download streams
-                # from object storage, so reusing them fails with "Server disconnected".
-                "Connection": "close",
                 "Accept": "application/json, text/plain, */*",
             }
         )
+
+    def _send(self, url: str, **kwargs: Any) -> httpx.Response:
+        """
+        Send a GET request, retrying once if the server dropped a pooled connection.
+
+        Connections are kept alive so consecutive API calls skip the TLS handshake. The API
+        server closes connections left idle while a long download streams from object storage,
+        and reusing one fails with `httpx.RemoteProtocolError`; the retry opens a fresh one.
+
+        Parameters:
+            url (str): The URL to send the GET request to.
+            **kwargs: Variable-length keyword arguments forwarded to `httpx.Client.get`.
+
+        Returns:
+            httpx.Response: The response from the GET request.
+        """
+        try:
+            return self._session.get(url, **kwargs)
+        except httpx.RemoteProtocolError:
+            return self._session.get(url, **kwargs)
 
     def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         """
@@ -107,7 +125,7 @@ class Sicar(Url):
             UrlNotOkException: If the request fails or the response status code is not 200 OK.
         """
         try:
-            response = self._session.get(url=url, **kwargs)
+            response = self._send(url, **kwargs)
         except httpx.HTTPError as error:
             raise UrlNotOkException(url) from error
 
@@ -302,7 +320,7 @@ class Sicar(Url):
             url = self._DOWNLOAD_URL
             params = {"fileName": file_name, "typeFile": file_type.extension}
 
-        response = self._session.get(url, params=params)
+        response = self._send(url, params=params)
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise PolygonNotFoundException(file_name)
@@ -561,6 +579,27 @@ class Sicar(Url):
             for state in State
         }
 
+    def _get_release_date(self, polygon: Polygon) -> str:
+        """
+        Get the release date of one polygon.
+
+        Parameters:
+            polygon (Polygon): The polygon.
+
+        Returns:
+            str: The release date in dd/mm/yyyy format (Brasília time).
+
+        Raises:
+            UrlNotOkException: If the request fails.
+            ValueError: If the response is not a timestamp.
+        """
+        response = self._get(
+            self._RELEASE_DATE,
+            params={"theme": self._theme(polygon, FileType.CSV)},
+        )
+        timestamp = int(response.text.strip()) / 1000
+        return datetime.fromtimestamp(timestamp, _BRASILIA).strftime("%d/%m/%Y")
+
     def get_release_dates(self) -> dict[Polygon, str]:
         """
         Get the release date of each polygon in SICAR.
@@ -570,18 +609,13 @@ class Sicar(Url):
 
         Raises:
             FailedToGetReleaseDateException: If a release date fails to load or cannot be parsed.
+
+        Note:
+            The requests run in parallel, one per polygon, as on the SICAR website.
         """
-        dates = {}
         try:
-            for polygon in Polygon:
-                response = self._get(
-                    self._RELEASE_DATE,
-                    params={"theme": self._theme(polygon, FileType.CSV)},
-                )
-                timestamp = int(response.text.strip()) / 1000
-                dates[polygon] = datetime.fromtimestamp(timestamp, _BRASILIA).strftime(
-                    "%d/%m/%Y"
-                )
+            with ThreadPoolExecutor(max_workers=len(Polygon)) as executor:
+                dates = executor.map(self._get_release_date, Polygon)
+                return dict(zip(Polygon, dates, strict=True))
         except (UrlNotOkException, ValueError) as error:
             raise FailedToGetReleaseDateException() from error
-        return dates
