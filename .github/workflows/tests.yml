@@ -43,7 +43,3 @@ jobs:
           uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
           uv run coverage report
           uv run coveralls
-
-      - name: Run integration tests
-        run: |
-          uv run python -m unittest tests/integration/*.py

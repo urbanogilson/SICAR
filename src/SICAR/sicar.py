@@ -12,6 +12,7 @@ import os
 import random
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -85,12 +86,29 @@ class Sicar(Url):
             else {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
                 "Accept-Encoding": "gzip, deflate, br",
-                # The API server drops idle keep-alive connections while a long download streams
-                # from object storage, so reusing them fails with "Server disconnected".
-                "Connection": "close",
                 "Accept": "application/json, text/plain, */*",
             }
         )
+
+    def _send(self, url: str, **kwargs: Any) -> httpx.Response:
+        """
+        Send a GET request, retrying once if the server dropped a pooled connection.
+
+        Connections are kept alive so consecutive API calls skip the TLS handshake. The API
+        server closes connections left idle while a long download streams from object storage,
+        and reusing one fails with `httpx.RemoteProtocolError`; the retry opens a fresh one.
+
+        Parameters:
+            url (str): The URL to send the GET request to.
+            **kwargs: Variable-length keyword arguments forwarded to `httpx.Client.get`.
+
+        Returns:
+            httpx.Response: The response from the GET request.
+        """
+        try:
+            return self._session.get(url, **kwargs)
+        except httpx.RemoteProtocolError:
+            return self._session.get(url, **kwargs)
 
     def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         """
@@ -107,7 +125,7 @@ class Sicar(Url):
             UrlNotOkException: If the request fails or the response status code is not 200 OK.
         """
         try:
-            response = self._session.get(url=url, **kwargs)
+            response = self._send(url, **kwargs)
         except httpx.HTTPError as error:
             raise UrlNotOkException(url) from error
 
@@ -302,7 +320,7 @@ class Sicar(Url):
             url = self._DOWNLOAD_URL
             params = {"fileName": file_name, "typeFile": file_type.extension}
 
-        response = self._session.get(url, params=params)
+        response = self._send(url, params=params)
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise PolygonNotFoundException(file_name)
@@ -323,6 +341,8 @@ class Sicar(Url):
         description: str,
         chunk_size: int = 1024,
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path:
         """
         Stream a file to disk with a progress bar.
@@ -330,12 +350,17 @@ class Sicar(Url):
         The file is written next to its destination with a ".part" suffix and renamed once
         complete, so an interrupted download never leaves a truncated file behind.
 
+        With `overwrite=False`, an existing file whose size matches the server's Content-Length
+        is kept and nothing is transferred.
+
         Parameters:
             url (str): The URL to download.
             path (Path): Where to save the file.
             description (str): Label for the progress bar.
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds. Defaults to 60.
+            overwrite (bool, optional): Download even if a complete file already exists. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path: The path to the downloaded file.
@@ -353,6 +378,15 @@ class Sicar(Url):
 
                 content_length = int(response.headers.get("Content-Length", 0))
 
+                if (
+                    not overwrite
+                    and content_length
+                    and path.is_file()
+                    and path.stat().st_size == content_length
+                ):
+                    logger.info("Skipping %s, already downloaded", path)
+                    return path
+
                 with (
                     open(partial, "wb") as fd,
                     tqdm(
@@ -360,6 +394,7 @@ class Sicar(Url):
                         unit="iB",
                         unit_scale=True,
                         desc=description,
+                        disable=not progress,
                     ) as progress_bar,
                 ):
                     for chunk in response.iter_bytes(chunk_size):
@@ -384,6 +419,8 @@ class Sicar(Url):
         tries: int,
         chunk_size: int,
         timeout: float,
+        overwrite: bool,
+        progress: bool,
     ) -> Path | None:
         """
         Download a file, retrying on transient failures.
@@ -397,6 +434,8 @@ class Sicar(Url):
             tries (int): The number of attempts.
             chunk_size (int): The size of each chunk to download.
             timeout (float): The per-request timeout, in seconds.
+            overwrite (bool): Download even if a complete file already exists.
+            progress (bool): Show a progress bar.
 
         Returns:
             Path | None: The path to the downloaded file, or None if SICAR has no such file
@@ -418,6 +457,8 @@ class Sicar(Url):
                     description=f"Downloading {info}",
                     chunk_size=chunk_size,
                     timeout=timeout,
+                    overwrite=overwrite,
+                    progress=progress,
                 )
             except PolygonNotFoundException as error:
                 logger.warning("%s", error)
@@ -439,6 +480,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.SHAPEFILE,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path | None:
         """
         Download a polygon for the specified state.
@@ -451,6 +494,8 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path | None: The path to the downloaded data (named "<UF>_<POLYGON>.<ext>"), or None if
@@ -468,6 +513,8 @@ class Sicar(Url):
             tries=tries,
             chunk_size=chunk_size,
             timeout=timeout,
+            overwrite=overwrite,
+            progress=progress,
         )
 
     def download_city(
@@ -481,6 +528,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.GPKG,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path | None:
         """
         Download a polygon for the specified city.
@@ -494,6 +543,8 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: CSV (attributes only) or GPKG. Defaults to GPKG.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path | None: The path to the downloaded data (named "<UF>_<City>_<POLYGON>.<ext>"), or None if
@@ -521,6 +572,8 @@ class Sicar(Url):
             tries=tries,
             chunk_size=chunk_size,
             timeout=timeout,
+            overwrite=overwrite,
+            progress=progress,
         )
 
     def download_country(
@@ -532,6 +585,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.SHAPEFILE,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> dict[str, Path | None]:
         """
         Download polygon for the entire country.
@@ -543,10 +598,15 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to each download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             dict[str, Path | None]: A dictionary mapping each state abbreviation to the path of the
                 downloaded data, or None if the download failed for that state.
+
+        Note:
+            Pass `overwrite=False` to resume an interrupted run: states already downloaded are skipped.
         """
         return {
             state.value: self.download_state(
@@ -557,9 +617,32 @@ class Sicar(Url):
                 chunk_size=chunk_size,
                 timeout=timeout,
                 file_type=file_type,
+                overwrite=overwrite,
+                progress=progress,
             )
             for state in State
         }
+
+    def _get_release_date(self, polygon: Polygon) -> str:
+        """
+        Get the release date of one polygon.
+
+        Parameters:
+            polygon (Polygon): The polygon.
+
+        Returns:
+            str: The release date in dd/mm/yyyy format (Brasília time).
+
+        Raises:
+            UrlNotOkException: If the request fails.
+            ValueError: If the response is not a timestamp.
+        """
+        response = self._get(
+            self._RELEASE_DATE,
+            params={"theme": self._theme(polygon, FileType.CSV)},
+        )
+        timestamp = int(response.text.strip()) / 1000
+        return datetime.fromtimestamp(timestamp, _BRASILIA).strftime("%d/%m/%Y")
 
     def get_release_dates(self) -> dict[Polygon, str]:
         """
@@ -570,18 +653,13 @@ class Sicar(Url):
 
         Raises:
             FailedToGetReleaseDateException: If a release date fails to load or cannot be parsed.
+
+        Note:
+            The requests run in parallel, one per polygon, as on the SICAR website.
         """
-        dates = {}
         try:
-            for polygon in Polygon:
-                response = self._get(
-                    self._RELEASE_DATE,
-                    params={"theme": self._theme(polygon, FileType.CSV)},
-                )
-                timestamp = int(response.text.strip()) / 1000
-                dates[polygon] = datetime.fromtimestamp(timestamp, _BRASILIA).strftime(
-                    "%d/%m/%Y"
-                )
+            with ThreadPoolExecutor(max_workers=len(Polygon)) as executor:
+                dates = executor.map(self._get_release_date, Polygon)
+                return dict(zip(Polygon, dates, strict=True))
         except (UrlNotOkException, ValueError) as error:
             raise FailedToGetReleaseDateException() from error
-        return dates

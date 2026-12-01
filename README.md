@@ -91,6 +91,20 @@ Files are saved as `<UF>_<POLYGON>.<ext>` for states and `<UF>_<City>_<POLYGON>.
 
 Set `logging.basicConfig(level=logging.DEBUG)` to see each download attempt.
 
+### Download options
+
+All download methods (`download_state`, `download_city`, `download_country`) also accept:
+
+- `overwrite=False`: keep files that are already complete instead of downloading them again. Use it to resume an interrupted `download_country` run.
+- `progress=False`: hide the progress bars (useful in logs and CI).
+
+```python
+# Resume a country download, without progress bars
+car.download_country(
+    Polygon.LEGAL_RESERVE, folder="brazil", overwrite=False, progress=False
+)
+```
+
 ### Run with Google Colab
 
 Using Google Colab, you don't need to install the dependencies on your computer and you can save files directly to your Google Drive.
@@ -173,7 +187,20 @@ Run the checks and tests:
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
+uv run interrogate src
 uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
+```
+
+Integration tests download real data from SICAR, so they are slow (about 10 minutes). CI runs them weekly; to test a pull request, run the *Integration tests* workflow on its branch (Actions tab, or `gh workflow run integration.yml --ref <branch>`). To run them locally:
+
+```bash
+uv run python -m unittest tests/integration/*.py
+```
+
+To try your local changes from outside the project environment, install the package as editable. `--with .` can reuse a stale cached build of the package and run old code:
+
+```bash
+uv run --isolated --no-project --with-editable . python -c "from SICAR import Sicar; print(Sicar().get_release_dates())"
 ```
 
 Alternatively, a fully configured development environment is available using [Visual Studio Code Dev Containers](https://code.visualstudio.com/docs/remote/containers).
