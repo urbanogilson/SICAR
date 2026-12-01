@@ -1,5 +1,5 @@
 ARG VARIANT="3.12"
-FROM mcr.microsoft.com/vscode/devcontainers/python:0-${VARIANT}
+FROM mcr.microsoft.com/devcontainers/python:3-${VARIANT}
 
 # Install additional OS packages.
 RUN apt-get update && apt-get install -y ccache
