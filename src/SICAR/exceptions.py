@@ -6,7 +6,10 @@ This module provides custom exception classes for specific error conditions.
 Classes:
     UrlNotOkException: Exception raised when a URL is inaccessible or returns an error.
     StateCodeNotValidException: Exception raised when an invalid state code is encountered.
-    FailedToDownloadCaptchaException: Exception raised when downloading a captcha fails.
+    PolygonNotValidException: Exception raised when an invalid polygon is encountered.
+    FileTypeNotValidException: Exception raised when a file type is invalid or unsupported.
+    CityNotValidException: Exception raised when a city does not exist in a state.
+    PolygonNotFoundException: Exception raised when SICAR has no file for the request.
     FailedToDownloadPolygonException: Exception raised when downloading a polygon fails.
     FailedToGetReleaseDateException: Exception raised when downloading release date fails.
 """
@@ -78,20 +81,74 @@ class PolygonNotValidException(Exception):
         super().__init__(f"Polygon {self.polygon} not valid!")
 
 
-class FailedToDownloadCaptchaException(Exception):
-    """Exception raised when downloading a captcha fails."""
+class FileTypeNotValidException(Exception):
+    """
+    Exception raised when a file type is invalid or unsupported for the request.
 
-    def __init__(self) -> None:
+    Attributes:
+        file_type (str): The invalid file type.
+    """
+
+    def __init__(self, file_type: str, reason: str = "not valid") -> None:
         """
-        Initialize an instance of FailedToDownloadCaptchaException.
+        Initialize an instance of FileTypeNotValidException.
 
         Parameters:
-            None
+            file_type (str): The invalid file type.
+            reason (str): Why the file type was rejected. Default is "not valid".
 
         Returns:
             None
         """
-        super().__init__("Failed to download captcha!")
+        self.file_type = file_type
+        super().__init__(f"File type {self.file_type} {reason}!")
+
+
+class CityNotValidException(Exception):
+    """
+    Exception raised when a city does not exist in a state.
+
+    Attributes:
+        state (str): The state code.
+        city (str | int): The invalid city name or IBGE code.
+    """
+
+    def __init__(self, state: str, city: str | int) -> None:
+        """
+        Initialize an instance of CityNotValidException.
+
+        Parameters:
+            state (str): The state code.
+            city (str | int): The invalid city name or IBGE code.
+
+        Returns:
+            None
+        """
+        self.state = state
+        self.city = city
+        super().__init__(f"City {self.city} not found in state {self.state}!")
+
+
+class PolygonNotFoundException(Exception):
+    """
+    Exception raised when SICAR has no file for the requested polygon.
+
+    Attributes:
+        file_name (str): The file that was requested.
+    """
+
+    def __init__(self, file_name: str) -> None:
+        """
+        Initialize an instance of PolygonNotFoundException.
+
+        Parameters:
+            file_name (str): The file that was requested.
+
+        Returns:
+            None
+        """
+        self.file_name = file_name
+        super().__init__(f"File {self.file_name} not found in SICAR!")
 
 
 class FailedToDownloadPolygonException(Exception):
