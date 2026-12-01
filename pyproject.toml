@@ -47,6 +47,7 @@ ignore_missing_imports = true
 
 [tool.interrogate]
 exclude = ["tests", "examples"]
+fail-under = 100
 verbose = 2
 generate-badge = ".github"
 

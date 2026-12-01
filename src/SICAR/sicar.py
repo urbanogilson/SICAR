@@ -341,6 +341,8 @@ class Sicar(Url):
         description: str,
         chunk_size: int = 1024,
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path:
         """
         Stream a file to disk with a progress bar.
@@ -348,12 +350,17 @@ class Sicar(Url):
         The file is written next to its destination with a ".part" suffix and renamed once
         complete, so an interrupted download never leaves a truncated file behind.
 
+        With `overwrite=False`, an existing file whose size matches the server's Content-Length
+        is kept and nothing is transferred.
+
         Parameters:
             url (str): The URL to download.
             path (Path): Where to save the file.
             description (str): Label for the progress bar.
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds. Defaults to 60.
+            overwrite (bool, optional): Download even if a complete file already exists. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path: The path to the downloaded file.
@@ -371,6 +378,15 @@ class Sicar(Url):
 
                 content_length = int(response.headers.get("Content-Length", 0))
 
+                if (
+                    not overwrite
+                    and content_length
+                    and path.is_file()
+                    and path.stat().st_size == content_length
+                ):
+                    logger.info("Skipping %s, already downloaded", path)
+                    return path
+
                 with (
                     open(partial, "wb") as fd,
                     tqdm(
@@ -378,6 +394,7 @@ class Sicar(Url):
                         unit="iB",
                         unit_scale=True,
                         desc=description,
+                        disable=not progress,
                     ) as progress_bar,
                 ):
                     for chunk in response.iter_bytes(chunk_size):
@@ -402,6 +419,8 @@ class Sicar(Url):
         tries: int,
         chunk_size: int,
         timeout: float,
+        overwrite: bool,
+        progress: bool,
     ) -> Path | None:
         """
         Download a file, retrying on transient failures.
@@ -415,6 +434,8 @@ class Sicar(Url):
             tries (int): The number of attempts.
             chunk_size (int): The size of each chunk to download.
             timeout (float): The per-request timeout, in seconds.
+            overwrite (bool): Download even if a complete file already exists.
+            progress (bool): Show a progress bar.
 
         Returns:
             Path | None: The path to the downloaded file, or None if SICAR has no such file
@@ -436,6 +457,8 @@ class Sicar(Url):
                     description=f"Downloading {info}",
                     chunk_size=chunk_size,
                     timeout=timeout,
+                    overwrite=overwrite,
+                    progress=progress,
                 )
             except PolygonNotFoundException as error:
                 logger.warning("%s", error)
@@ -457,6 +480,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.SHAPEFILE,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path | None:
         """
         Download a polygon for the specified state.
@@ -469,6 +494,8 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path | None: The path to the downloaded data (named "<UF>_<POLYGON>.<ext>"), or None if
@@ -486,6 +513,8 @@ class Sicar(Url):
             tries=tries,
             chunk_size=chunk_size,
             timeout=timeout,
+            overwrite=overwrite,
+            progress=progress,
         )
 
     def download_city(
@@ -499,6 +528,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.GPKG,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> Path | None:
         """
         Download a polygon for the specified city.
@@ -512,6 +543,8 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to the download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: CSV (attributes only) or GPKG. Defaults to GPKG.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             Path | None: The path to the downloaded data (named "<UF>_<City>_<POLYGON>.<ext>"), or None if
@@ -539,6 +572,8 @@ class Sicar(Url):
             tries=tries,
             chunk_size=chunk_size,
             timeout=timeout,
+            overwrite=overwrite,
+            progress=progress,
         )
 
     def download_country(
@@ -550,6 +585,8 @@ class Sicar(Url):
         timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
         *,
         file_type: FileType | str = FileType.SHAPEFILE,
+        overwrite: bool = True,
+        progress: bool = True,
     ) -> dict[str, Path | None]:
         """
         Download polygon for the entire country.
@@ -561,10 +598,15 @@ class Sicar(Url):
             chunk_size (int, optional): The size of each chunk to download. Defaults to 1024.
             timeout (float, optional): The per-request timeout, in seconds, applied to each download stream. Defaults to 60.
             file_type (FileType | str, optional): The file format: SHAPEFILE (zip), CSV (attributes only) or GPKG. Defaults to SHAPEFILE.
+            overwrite (bool, optional): Download even if the file already exists. With False, a file whose size matches SICAR's is kept and not downloaded again. Defaults to True.
+            progress (bool, optional): Show a progress bar. Defaults to True.
 
         Returns:
             dict[str, Path | None]: A dictionary mapping each state abbreviation to the path of the
                 downloaded data, or None if the download failed for that state.
+
+        Note:
+            Pass `overwrite=False` to resume an interrupted run: states already downloaded are skipped.
         """
         return {
             state.value: self.download_state(
@@ -575,6 +617,8 @@ class Sicar(Url):
                 chunk_size=chunk_size,
                 timeout=timeout,
                 file_type=file_type,
+                overwrite=overwrite,
+                progress=progress,
             )
             for state in State
         }

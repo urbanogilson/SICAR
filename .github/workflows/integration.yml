@@ -1,0 +1,35 @@
+name: Integration tests
+
+# These tests download real data from SICAR, so they are slow (~10 min) and depend on the
+# website. They run weekly to catch changes on the SICAR side, on demand, and on pull requests
+# that touch the library or the tests themselves. The schedule uses an arbitrary minute and
+# hour to avoid the top-of-the-hour rush on GitHub runners and SICAR.
+on:
+  schedule:
+    - cron: "41 3 * * 2"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/integration/**"
+      - "pyproject.toml"
+      - "uv.lock"
+  workflow_dispatch:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install requirements
+        run: uv sync
+
+      - name: Run integration tests
+        run: uv run python -m unittest tests/integration/*.py

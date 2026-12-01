@@ -91,6 +91,18 @@ Os arquivos são salvos como `<UF>_<POLIGONO>.<ext>` para estados e `<UF>_<Munic
 
 Use `logging.basicConfig(level=logging.DEBUG)` para ver cada tentativa de download.
 
+### Opções de download
+
+Todos os métodos de download (`download_state`, `download_city`, `download_country`) também aceitam:
+
+- `overwrite=False`: mantém os arquivos que já estão completos em vez de baixá-los novamente. Use para retomar um `download_country` interrompido.
+- `progress=False`: oculta as barras de progresso (útil em logs e CI).
+
+```python
+# Retoma o download do país, sem barras de progresso
+car.download_country(Polygon.LEGAL_RESERVE, folder="brasil", overwrite=False, progress=False)
+```
+
 ### Executar com Google Colab
 
 Usando o Google Colab, você não precisa instalar as dependências no seu computador e pode salvar os arquivos diretamente no seu Google Drive.
@@ -173,7 +185,20 @@ Rode as verificações e os testes:
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src
+uv run interrogate src
 uv run coverage run --rcfile=pyproject.toml -m unittest tests/unit/*.py
+```
+
+Os testes de integração baixam dados reais do SICAR e por isso são lentos (cerca de 10 minutos). A CI os executa semanalmente e em pull requests que alteram a biblioteca:
+
+```bash
+uv run python -m unittest tests/integration/*.py
+```
+
+Para testar suas alterações locais fora do ambiente do projeto, instale o pacote como editável. `--with .` pode reutilizar uma build antiga do pacote em cache e executar código desatualizado:
+
+```bash
+uv run --isolated --no-project --with-editable . python -c "from SICAR import Sicar; print(Sicar().get_release_dates())"
 ```
 
 Como alternativa, um ambiente de desenvolvimento totalmente configurado está disponível usando [Visual Studio Code Dev Containers](https://code.visualstudio.com/docs/remote/containers).

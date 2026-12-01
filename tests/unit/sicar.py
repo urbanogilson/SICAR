@@ -52,7 +52,7 @@ class SicarTestCase(unittest.TestCase):
         self.sleep = sleep.start()
         self.addCleanup(sleep.stop)
         tqdm = patch("SICAR.sicar.tqdm")
-        tqdm.start()
+        self.tqdm = tqdm.start()
         self.addCleanup(tqdm.stop)
 
 
@@ -234,6 +234,39 @@ class DownloadFileTestCase(SicarTestCase):
             3
         )
 
+    def test_skips_complete_file_when_not_overwriting(self):
+        self.path.write_bytes(b"abcdef")
+        self.sicar._session.stream.return_value = stream()
+        with self.assertLogs("SICAR", level="INFO"):
+            path = self.sicar._download_file(S3_URL, self.path, "desc", overwrite=False)
+        self.assertEqual(path, self.path)
+        self.sicar._session.stream.return_value.__enter__.return_value.iter_bytes.assert_not_called()
+        self.assertEqual(os.listdir(self.folder.name), ["AC_APPS.zip"])
+
+    def test_redownloads_incomplete_file_when_not_overwriting(self):
+        self.path.write_bytes(b"abc")
+        self.sicar._session.stream.return_value = stream()
+        self.sicar._download_file(S3_URL, self.path, "desc", overwrite=False)
+        self.assertEqual(self.path.read_bytes(), b"abcdef")
+
+    def test_redownloads_when_size_unknown(self):
+        self.path.write_bytes(b"abcdef")
+        self.sicar._session.stream.return_value = stream(headers={}, chunks=(b"new",))
+        self.sicar._download_file(S3_URL, self.path, "desc", overwrite=False)
+        self.assertEqual(self.path.read_bytes(), b"new")
+
+    def test_overwrites_by_default(self):
+        self.path.write_bytes(b"old!!!")
+        self.sicar._session.stream.return_value = stream()
+        self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(self.path.read_bytes(), b"abcdef")
+
+    def test_progress_bar(self):
+        for progress in (True, False):
+            self.sicar._session.stream.return_value = stream()
+            self.sicar._download_file(S3_URL, self.path, "desc", progress=progress)
+            self.assertEqual(self.tqdm.call_args.kwargs["disable"], not progress)
+
     def test_success_without_content_length(self):
         self.sicar._session.stream.return_value = stream(headers={})
         self.sicar._download_file(S3_URL, self.path, "desc")
@@ -276,6 +309,8 @@ class DownloadTestCase(SicarTestCase):
             description="Downloading 'APPS' (SHP) for 'AC'",
             chunk_size=1024,
             timeout=60,
+            overwrite=True,
+            progress=True,
         )
 
     def test_download_state_file_type(self):
@@ -332,7 +367,14 @@ class DownloadTestCase(SicarTestCase):
     def test_download_country(self):
         self.sicar.download_state = MagicMock(return_value=Path("x.gpkg"))
         result = self.sicar.download_country(
-            Polygon.APPS, self.folder.name, 2, 10, 5, file_type="gpkg"
+            Polygon.APPS,
+            self.folder.name,
+            2,
+            10,
+            5,
+            file_type="gpkg",
+            overwrite=False,
+            progress=False,
         )
         self.assertEqual(result, {state.value: Path("x.gpkg") for state in State})
         self.sicar.download_state.assert_any_call(
@@ -343,6 +385,8 @@ class DownloadTestCase(SicarTestCase):
             chunk_size=10,
             timeout=5,
             file_type="gpkg",
+            overwrite=False,
+            progress=False,
         )
 
 
