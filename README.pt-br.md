@@ -100,7 +100,9 @@ Todos os métodos de download (`download_state`, `download_city`, `download_coun
 
 ```python
 # Retoma o download do país, sem barras de progresso
-car.download_country(Polygon.LEGAL_RESERVE, folder="brasil", overwrite=False, progress=False)
+car.download_country(
+    Polygon.LEGAL_RESERVE, folder="brasil", overwrite=False, progress=False
+)
 ```
 
 ### Executar com Google Colab
