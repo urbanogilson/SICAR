@@ -325,14 +325,37 @@ class Sicar(Url):
         if response.status_code == httpx.codes.NOT_FOUND:
             raise PolygonNotFoundException(file_name)
 
+        request_url = httpx.URL(url, params=params)
+
+        if response.status_code != httpx.codes.OK:
+            reason = f"SICAR answered {self._describe_status(response.status_code)} for {request_url}"
+            if httpx.codes.is_server_error(response.status_code):
+                reason += " (an error on SICAR's side; try again later)"
+            raise FailedToDownloadPolygonException(reason)
+
         file_url = response.text.strip()
 
-        if response.status_code != httpx.codes.OK or not file_url.startswith(
-            "https://"
-        ):
-            raise FailedToDownloadPolygonException()
+        if not file_url.startswith("https://"):
+            raise FailedToDownloadPolygonException(
+                f"SICAR answered {file_url[:100]!r} instead of a download URL for {request_url}"
+            )
 
         return file_url
+
+    @staticmethod
+    def _describe_status(status_code: int) -> str:
+        """
+        Describe an HTTP status code, e.g. "HTTP 500 Internal Server Error".
+
+        Parameters:
+            status_code (int): The HTTP status code.
+
+        Returns:
+            str: The code followed by its reason phrase, when known.
+        """
+        return (
+            f"HTTP {status_code} {httpx.codes.get_reason_phrase(status_code)}".strip()
+        )
 
     def _download_file(
         self,
@@ -374,7 +397,9 @@ class Sicar(Url):
         try:
             with self._session.stream("GET", url, timeout=timeout) as response:
                 if response.status_code != httpx.codes.OK:
-                    raise FailedToDownloadPolygonException()
+                    raise FailedToDownloadPolygonException(
+                        f"The file server answered {self._describe_status(response.status_code)}"
+                    )
 
                 content_length = int(response.headers.get("Content-Length", 0))
 
@@ -403,7 +428,9 @@ class Sicar(Url):
 
             os.replace(partial, path)
         except httpx.HTTPError as error:
-            raise FailedToDownloadPolygonException() from error
+            raise FailedToDownloadPolygonException(
+                f"{type(error).__name__}: {error}"
+            ) from error
         finally:
             partial.unlink(missing_ok=True)
 
@@ -447,6 +474,8 @@ class Sicar(Url):
         path = Path(folder) / f"{prefix}_{polygon.value}.{file_type.extension}"
         info = f"'{polygon.value}' ({file_type.value}) for '{city + '/' if city else ''}{state.value}'"
 
+        last_error: Exception | None = None
+
         for attempt in range(1, tries + 1):
             try:
                 logger.debug("[%02d] - Requesting %s", attempt, info)
@@ -464,10 +493,17 @@ class Sicar(Url):
                 logger.warning("%s", error)
                 return None
             except (FailedToDownloadPolygonException, httpx.HTTPError) as error:
+                last_error = error
                 logger.debug("[%02d] - %s when requesting %s", attempt, error, info)
                 if attempt < tries:
                     time.sleep(attempt + random.random())
 
+        logger.warning(
+            "Gave up on %s after %d attempt(s). Last error: %s",
+            info,
+            tries,
+            last_error,
+        )
         return None
 
     def download_state(

@@ -208,13 +208,31 @@ class GetFileUrlTestCase(SicarTestCase):
         self.sicar._session.get.return_value = response(
             httpx.codes.INTERNAL_SERVER_ERROR, text="https://oops"
         )
-        with self.assertRaises(FailedToDownloadPolygonException):
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
             self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.SHAPEFILE)
+        self.assertEqual(
+            str(context.exception),
+            f"Failed to download polygon! SICAR answered HTTP 500 Internal Server Error"
+            f" for {API}/geo/zip?uf=AC&tema=APPS (an error on SICAR's side; try again later)",
+        )
+
+    def test_client_error(self):
+        self.sicar._session.get.return_value = response(httpx.codes.FORBIDDEN)
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
+            self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.CSV)
+        self.assertEqual(
+            context.exception.reason,
+            f"SICAR answered HTTP 403 Forbidden for {API}/downloadBase/get-url-file-s3"
+            "?fileName=AC_APP.csv&typeFile=csv",
+        )
 
     def test_unexpected_body(self):
         self.sicar._session.get.return_value = response(text="<html>")
-        with self.assertRaises(FailedToDownloadPolygonException):
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
             self.sicar._get_file_url(State.AC, Polygon.APPS, FileType.CSV)
+        self.assertIn(
+            "SICAR answered '<html>' instead of a download URL", str(context.exception)
+        )
 
 
 class DownloadFileTestCase(SicarTestCase):
@@ -274,8 +292,11 @@ class DownloadFileTestCase(SicarTestCase):
 
     def test_bad_status(self):
         self.sicar._session.stream.return_value = stream(httpx.codes.FORBIDDEN)
-        with self.assertRaises(FailedToDownloadPolygonException):
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
             self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(
+            context.exception.reason, "The file server answered HTTP 403 Forbidden"
+        )
         self.assertEqual(os.listdir(self.folder.name), [])
 
     def test_interrupted_download_leaves_no_file(self):
@@ -284,8 +305,9 @@ class DownloadFileTestCase(SicarTestCase):
             raise httpx.ReadTimeout("timeout")
 
         self.sicar._session.stream.return_value = stream(chunks=chunks())
-        with self.assertRaises(FailedToDownloadPolygonException):
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
             self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(context.exception.reason, "ReadTimeout: timeout")
         self.assertEqual(os.listdir(self.folder.name), [])
 
 
@@ -348,9 +370,15 @@ class DownloadTestCase(SicarTestCase):
         self.assertEqual(self.sleep.call_count, 2)
 
     def test_gives_up_after_tries(self):
-        self.sicar._download_file.side_effect = FailedToDownloadPolygonException()
-        self.assertIsNone(
-            self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name, 2)
+        self.sicar._download_file.side_effect = FailedToDownloadPolygonException("boom")
+        with self.assertLogs("SICAR", level="WARNING") as logs:
+            self.assertIsNone(
+                self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name, 2)
+            )
+        self.assertIn(
+            "Gave up on 'APPS' (SHP) for 'AC' after 2 attempt(s)."
+            " Last error: Failed to download polygon! boom",
+            logs.output[-1],
         )
         self.assertEqual(self.sicar._download_file.call_count, 2)
         self.assertEqual(self.sleep.call_count, 1)
