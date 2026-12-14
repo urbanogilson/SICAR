@@ -54,6 +54,12 @@ class ExceptionTestCase(unittest.TestCase):
         with self.assertRaises(FailedToDownloadPolygonException) as context:
             raise FailedToDownloadPolygonException()
         self.assertEqual(str(context.exception), "Failed to download polygon!")
+        self.assertIsNone(context.exception.reason)
+
+    def test_failed_to_download_polygon_exception_with_reason(self):
+        error = FailedToDownloadPolygonException("HTTP 500")
+        self.assertEqual(error.reason, "HTTP 500")
+        self.assertEqual(str(error), "Failed to download polygon! HTTP 500")
 
     def test_failed_to_get_release_dates_exception(self):
         with self.assertRaises(FailedToGetReleaseDateException) as context:

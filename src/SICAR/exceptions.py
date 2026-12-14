@@ -152,19 +152,26 @@ class PolygonNotFoundException(Exception):
 
 
 class FailedToDownloadPolygonException(Exception):
-    """Exception raised when downloading a polygon fails."""
+    """
+    Exception raised when downloading a polygon fails.
 
-    def __init__(self) -> None:
+    Attributes:
+        reason (str | None): Why the download failed, if known.
+    """
+
+    def __init__(self, reason: str | None = None) -> None:
         """
         Initialize an instance of FailedToDownloadPolygonException.
 
         Parameters:
-            None
+            reason (str | None, optional): Why the download failed, if known.
 
         Returns:
             None
         """
-        super().__init__("Failed to download polygon!")
+        self.reason = reason
+        message = "Failed to download polygon!"
+        super().__init__(f"{message} {reason}" if reason else message)
 
 
 class FailedToGetReleaseDateException(Exception):
