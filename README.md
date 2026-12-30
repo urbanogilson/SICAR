@@ -36,7 +36,10 @@ Or with pip:
 pip install "git+https://github.com/urbanogilson/SICAR"
 ```
 
-If you don't want to install dependencies on your computer or don't know how to install them, we strongly recommend [Google Colab](#run-with-google-colab).
+If you don't want to install dependencies on your computer or don't know how to install them, you can use [Google Colab](#run-with-google-colab), subject to the network restriction below.
+
+> [!IMPORTANT]
+> SICAR appears to accept connections only from Brazil (observed in December 2026). From other countries, including most Google Colab, GitHub Codespaces and GitHub Actions machines, requests fail with `ConnectTimeout`. Run the package from a Brazilian network, or set the `HTTPS_PROXY` environment variable to a proxy in Brazil before creating `Sicar()`.
 
 ## Documentation
 
@@ -107,7 +110,7 @@ car.download_country(
 
 ### Run with Google Colab
 
-Using Google Colab, you don't need to install the dependencies on your computer and you can save files directly to your Google Drive.
+Using Google Colab, you don't need to install the dependencies on your computer and you can save files directly to your Google Drive. Colab machines are usually outside Brazil, so you may need a proxy: see the note in [Installation](#installation).
 
 [![Open In Collab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/urbanogilson/SICAR/blob/main/examples/colab.ipynb)
 

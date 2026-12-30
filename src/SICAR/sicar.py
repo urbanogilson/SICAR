@@ -124,13 +124,18 @@ class Sicar(Url):
         Raises:
             UrlNotOkException: If the request fails or the response status code is not 200 OK.
         """
+        request_url = str(httpx.URL(url, params=kwargs.get("params")))
+
         try:
             response = self._send(url, **kwargs)
         except httpx.HTTPError as error:
-            raise UrlNotOkException(url) from error
+            raise UrlNotOkException(request_url, self._describe_error(error)) from error
 
         if response.status_code != httpx.codes.OK:
-            raise UrlNotOkException(url)
+            raise UrlNotOkException(
+                request_url,
+                f"SICAR answered {self._describe_status(response.status_code)}",
+            )
 
         return response
 
@@ -357,6 +362,29 @@ class Sicar(Url):
             f"HTTP {status_code} {httpx.codes.get_reason_phrase(status_code)}".strip()
         )
 
+    @staticmethod
+    def _describe_error(error: Exception) -> str:
+        """
+        Describe an error from the SICAR API, explaining what a connection timeout usually means.
+
+        Parameters:
+            error (Exception): The error to describe.
+
+        Returns:
+            str: The error, preceded by its type for transport errors.
+        """
+        if not isinstance(error, httpx.HTTPError):
+            return str(error)
+
+        description = f"{type(error).__name__}: {error}"
+        if isinstance(error, httpx.ConnectTimeout):
+            description += (
+                " (could not connect to SICAR: it may be down, or blocking connections"
+                " from outside Brazil, which includes most cloud services such as Google Colab;"
+                " try from a Brazilian network)"
+            )
+        return description
+
     def _download_file(
         self,
         url: str,
@@ -502,7 +530,7 @@ class Sicar(Url):
             "Gave up on %s after %d attempt(s). Last error: %s",
             info,
             tries,
-            last_error,
+            self._describe_error(last_error) if last_error else None,
         )
         return None
 
@@ -698,4 +726,4 @@ class Sicar(Url):
                 dates = executor.map(self._get_release_date, Polygon)
                 return dict(zip(Polygon, dates, strict=True))
         except (UrlNotOkException, ValueError) as error:
-            raise FailedToGetReleaseDateException() from error
+            raise FailedToGetReleaseDateException(str(error)) from error
