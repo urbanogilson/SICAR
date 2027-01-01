@@ -105,8 +105,9 @@ class GetTestCase(SicarTestCase):
 
     def test_get_transport_error(self):
         self.sicar._session.get.side_effect = httpx.ConnectError("boom")
-        with self.assertRaises(UrlNotOkException):
+        with self.assertRaises(UrlNotOkException) as context:
             self.sicar._get("https://example.com")
+        self.assertEqual(context.exception.reason, "ConnectError: boom")
 
 
 class ParseTestCase(unittest.TestCase):
@@ -299,6 +300,13 @@ class DownloadFileTestCase(SicarTestCase):
         )
         self.assertEqual(os.listdir(self.folder.name), [])
 
+    def test_connect_timeout_does_not_blame_sicar(self):
+        # The file server, unlike the API, accepts connections from outside Brazil.
+        self.sicar._session.stream.side_effect = httpx.ConnectTimeout("timed out")
+        with self.assertRaises(FailedToDownloadPolygonException) as context:
+            self.sicar._download_file(S3_URL, self.path, "desc")
+        self.assertEqual(context.exception.reason, "ConnectTimeout: timed out")
+
     def test_interrupted_download_leaves_no_file(self):
         def chunks():
             yield b"abc"
@@ -383,6 +391,14 @@ class DownloadTestCase(SicarTestCase):
         self.assertEqual(self.sicar._download_file.call_count, 2)
         self.assertEqual(self.sleep.call_count, 1)
 
+    def test_gives_up_explains_connection_failure(self):
+        self.sicar._get_file_url.side_effect = httpx.ConnectTimeout("timed out")
+        with self.assertLogs("SICAR", level="WARNING") as logs:
+            self.assertIsNone(
+                self.sicar.download_state(State.AC, Polygon.APPS, self.folder.name)
+            )
+        self.assertIn("ConnectTimeout: timed out (could not connect", logs.output[-1])
+
     def test_not_found_does_not_retry(self):
         self.sicar._get_file_url.side_effect = PolygonNotFoundException("AC_APP.csv")
         with self.assertLogs("SICAR", level="WARNING"):
@@ -437,6 +453,14 @@ class ReleaseDatesTestCase(SicarTestCase):
         self.sicar._session.get.return_value = response(httpx.codes.BAD_GATEWAY)
         with self.assertRaises(FailedToGetReleaseDateException):
             self.sicar.get_release_dates()
+
+    def test_get_release_dates_connect_timeout(self):
+        self.sicar._session.get.side_effect = httpx.ConnectTimeout("timed out")
+        with self.assertRaises(FailedToGetReleaseDateException) as context:
+            self.sicar.get_release_dates()
+        message = str(context.exception)
+        self.assertIn(f"{API}/theme/latest-update?theme=AREA_IMOVEL", message)
+        self.assertIn("ConnectTimeout: timed out (could not connect", message)
 
     def test_get_release_dates_bad_body(self):
         self.sicar._session.get.return_value = response(text="<html>")

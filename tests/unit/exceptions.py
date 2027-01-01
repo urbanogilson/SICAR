@@ -18,6 +18,14 @@ class ExceptionTestCase(unittest.TestCase):
         with self.assertRaises(UrlNotOkException) as context:
             raise UrlNotOkException(url)
         self.assertEqual(str(context.exception), f"Oh no! Failed to access {url}!")
+        self.assertIsNone(context.exception.reason)
+
+    def test_url_not_ok_exception_with_reason(self):
+        error = UrlNotOkException("https://example.com", "HTTP 500")
+        self.assertEqual(error.reason, "HTTP 500")
+        self.assertEqual(
+            str(error), "Oh no! Failed to access https://example.com! HTTP 500"
+        )
 
     def test_state_code_not_valid_exception(self):
         state = "XYZ"
@@ -65,3 +73,9 @@ class ExceptionTestCase(unittest.TestCase):
         with self.assertRaises(FailedToGetReleaseDateException) as context:
             raise FailedToGetReleaseDateException()
         self.assertEqual(str(context.exception), "Failed to get release date!")
+        self.assertIsNone(context.exception.reason)
+
+    def test_failed_to_get_release_dates_exception_with_reason(self):
+        error = FailedToGetReleaseDateException("HTTP 500")
+        self.assertEqual(error.reason, "HTTP 500")
+        self.assertEqual(str(error), "Failed to get release date! HTTP 500")

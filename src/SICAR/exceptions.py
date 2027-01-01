@@ -21,20 +21,24 @@ class UrlNotOkException(Exception):
 
     Attributes:
         url (str): The problematic URL.
+        reason (str | None): Why the request failed, if known.
     """
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, reason: str | None = None) -> None:
         """
         Initialize an instance of UrlNotOkException.
 
         Parameters:
             url (str): The problematic URL.
+            reason (str | None, optional): Why the request failed, if known.
 
         Returns:
             None
         """
         self.url = url
-        super().__init__(f"Oh no! Failed to access {self.url}!")
+        self.reason = reason
+        message = f"Oh no! Failed to access {self.url}!"
+        super().__init__(f"{message} {reason}" if reason else message)
 
 
 class StateCodeNotValidException(Exception):
@@ -175,16 +179,23 @@ class FailedToDownloadPolygonException(Exception):
 
 
 class FailedToGetReleaseDateException(Exception):
-    """Exception raised when get release date fails."""
+    """
+    Exception raised when get release date fails.
 
-    def __init__(self) -> None:
+    Attributes:
+        reason (str | None): Why getting the release date failed, if known.
+    """
+
+    def __init__(self, reason: str | None = None) -> None:
         """
         Initialize an instance of FailedToGetReleaseDateException.
 
         Parameters:
-            None
+            reason (str | None, optional): Why getting the release date failed, if known.
 
         Returns:
             None
         """
-        super().__init__("Failed to get release date!")
+        self.reason = reason
+        message = "Failed to get release date!"
+        super().__init__(f"{message} {reason}" if reason else message)
